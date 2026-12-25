@@ -174,15 +174,15 @@ const fn shortest_utf8(length: usize, value: u32) -> bool {
 /// by every string, including the ones that are entirely ASCII. See the note
 /// on [`skip_escape`], which has to leave with it.
 #[inline(never)]
-fn skip_utf8_multibyte(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    let mut i = *start;
+fn skip_utf8_multibyte(buf: &[u8], from: usize, max: usize) -> usize {
+    let mut i = from;
     let Some(first) = at(buf, i) else {
-        return false;
+        return from;
     };
     // `> 0xC1` rejects the two over-long lead bytes; `< 0xF5` rejects
     // anything above U+10FFFF.
     if !(first > 0xC1 && first < 0xF5) {
-        return false;
+        return from;
     }
 
     let bit_count = count_high_bits(first);
@@ -206,25 +206,9 @@ fn skip_utf8_multibyte(buf: &[u8], start: &mut usize, max: usize) -> bool {
     }
 
     if j == 0 && shortest_utf8(bit_count, value) {
-        *start = i.saturating_add(1);
-        return true;
+        return i.saturating_add(1);
     }
-    false
-}
-
-/// `skipUTF8`.
-fn skip_utf8(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    if *start >= max {
-        return false;
-    }
-    match at(buf, *start) {
-        Some(c) if is_ascii(c) => {
-            *start = start.saturating_add(1);
-            true
-        }
-        Some(_) => skip_utf8_multibyte(buf, start, max),
-        None => false,
-    }
+    from
 }
 
 /// `NOT_A_HEX_CHAR`.
@@ -384,26 +368,24 @@ fn skip_hex_escape(buf: &[u8], start: &mut usize, max: usize) -> bool {
 /// `json-ir`. Keeping the two-byte escapes here and outlining only the rest
 /// is worse than both, for the same reason: the match stays.
 #[inline(never)]
-fn skip_escape(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    let mut i = *start;
-    let mut ret = false;
+fn skip_escape(buf: &[u8], from: usize, max: usize) -> usize {
+    let mut i = from;
 
     // `i < max - 1`: an escape needs at least one byte after the backslash.
     if i < max.saturating_sub(1) && at(buf, i) == Some(b'\\') {
         match at(buf, i.saturating_add(1)) {
-            Some(b'u') => ret = skip_hex_escape(buf, &mut i, max),
+            // On a refusal this leaves `i` where it was.
+            Some(b'u') => {
+                skip_hex_escape(buf, &mut i, max);
+            }
             Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
                 i = i.saturating_add(2);
-                ret = true;
             }
             _ => {}
         }
     }
 
-    if ret {
-        *start = i;
-    }
-    ret
+    i
 }
 
 /// `skipString`.
@@ -427,16 +409,22 @@ pub(crate) fn skip_string(buf: &[u8], start: &mut usize, max: usize) -> bool {
                     break;
                 }
                 Some(b'\\') => {
-                    if !skip_escape(buf, &mut i, max) {
+                    let next = skip_escape(buf, i, max);
+                    if next == i {
                         break;
                     }
+                    i = next;
                 }
                 // An unescaped control character is not allowed.
                 Some(c) if is_cntrl(c) => break,
+                // `skipUTF8`: an ASCII byte is its own encoding.
+                Some(c) if is_ascii(c) => i = i.saturating_add(1),
                 Some(_) => {
-                    if !skip_utf8(buf, &mut i, max) {
+                    let next = skip_utf8_multibyte(buf, i, max);
+                    if next == i {
                         break;
                     }
+                    i = next;
                 }
                 None => break,
             }
