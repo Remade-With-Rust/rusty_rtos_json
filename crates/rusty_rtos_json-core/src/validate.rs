@@ -119,16 +119,47 @@ pub(crate) fn at(buf: &[u8], i: usize) -> Option<u8> {
 
 // ---- the scanners --------------------------------------------------------
 
-/// `skipSpace`.
-pub(crate) fn skip_space(buf: &[u8], start: &mut usize) {
-    let mut i = *start;
-    while i < buf.len() {
-        match at(buf, i) {
-            Some(c) if is_space(c) => i = i.saturating_add(1),
-            _ => break,
+/// `skipSpace`, answering with the byte it stops on.
+///
+/// Most tokens have no space in front of them, and every byte above a space
+/// ends the skip, so one comparison settles those. The run itself is out of
+/// line: it was inlined into the collection walker at four places, and its
+/// constants sat in registers the walk wanted.
+#[inline(always)]
+pub(crate) fn token(buf: &[u8], i: &mut usize) -> Option<u8> {
+    match at(buf, *i) {
+        Some(c) if c > b' ' => Some(c),
+        None => None,
+        Some(_) => {
+            *i = space_run(buf, *i);
+            at(buf, *i)
         }
     }
-    *start = i;
+}
+
+/// `skipSpace`.
+#[inline(always)]
+pub(crate) fn skip_space(buf: &[u8], start: &mut usize) {
+    token(buf, start);
+}
+
+/// The end of the run of whitespace at `from`.
+///
+/// Whitespace in bulk is indentation, which is spaces, so they go two at a
+/// time and one bound covers both.
+#[inline(never)]
+fn space_run(buf: &[u8], from: usize) -> usize {
+    let mut rest = buf.get(from..).unwrap_or(&[]);
+    while let [c, tail @ ..] = rest {
+        if *c != b' ' && (*c > b' ' || !is_space(*c)) {
+            break;
+        }
+        rest = tail;
+        while let [b' ', b' ', tail @ ..] = rest {
+            rest = tail;
+        }
+    }
+    buf.len().wrapping_sub(rest.len())
 }
 
 /// `countHighBits`.
@@ -554,7 +585,7 @@ fn skip_number(buf: &[u8], start: &mut usize) -> bool {
 /// `skipAnyScalar`, out of line. The callers that want it in line call
 /// [`any_scalar`] instead.
 pub(crate) fn skip_any_scalar(buf: &[u8], start: &mut usize) -> bool {
-    any_scalar(buf, start)
+    any_scalar(buf, at(buf, *start), start)
 }
 
 /// The body of [`skip_any_scalar`], for the call sites that want it in line.
@@ -573,7 +604,7 @@ pub(crate) fn skip_any_scalar(buf: &[u8], start: &mut usize) -> bool {
 /// keeps the call, and that is where the 3,972,988 was. Both instruments
 /// then win: search-ir -669,013 and json-ir -1,117,915.
 #[inline(always)]
-fn any_scalar(buf: &[u8], start: &mut usize) -> bool {
+fn any_scalar(buf: &[u8], first: Option<u8>, start: &mut usize) -> bool {
     // One dispatch on the first byte instead of up to three failed parses.
     // JSON is unambiguous at the first character, so at most one of these can
     // succeed: `skip_string` needs `"`, each literal needs its own initial,
@@ -592,7 +623,9 @@ fn any_scalar(buf: &[u8], start: &mut usize) -> bool {
     // running it is invisible to everything downstream.
     //
     // And no guard on the bound: past the end the read answers `None`.
-    match at(buf, *start) {
+    //
+    // `first` is the byte at `*start`, which every caller has just read.
+    match first {
         Some(b'"') => skip_string(buf, start),
         Some(b't') => skip_literal(buf, start, b"true"),
         Some(b'f') => skip_literal(buf, start, b"false"),
@@ -606,18 +639,22 @@ fn any_scalar(buf: &[u8], start: &mut usize) -> bool {
 ///
 /// A comma before a closing bracket answers false, which is what makes a
 /// trailing comma illegal.
+#[inline]
 pub(crate) fn skip_space_and_comma(buf: &[u8], start: &mut usize) -> bool {
-    skip_space(buf, start);
-    let mut i = *start;
-    if at(buf, i) == Some(b',') {
-        i = i.saturating_add(1);
-        skip_space(buf, &mut i);
-        if at(buf, i).is_some_and(|c| !is_close_bracket(c)) {
-            *start = i;
-            return true;
-        }
+    after_comma(buf, start).is_some()
+}
+
+/// [`skip_space_and_comma`], answering with the byte the content starts on.
+#[inline(always)]
+fn after_comma(buf: &[u8], start: &mut usize) -> Option<u8> {
+    // The comma first, then the space that may stand in front of it.
+    if at(buf, *start) != Some(b',') && token(buf, start) != Some(b',') {
+        return None;
     }
-    false
+    let mut i = start.wrapping_add(1);
+    let next = token(buf, &mut i).filter(|c| !is_close_bracket(*c))?;
+    *start = i;
+    Some(next)
 }
 
 /// `skipArrayScalars`.
@@ -628,28 +665,27 @@ pub(crate) fn skip_space_and_comma(buf: &[u8], start: &mut usize) -> bool {
 /// that behind a call and a frame. Worth -994,800 on search-ir on its own
 /// and -2,432,600 on json-ir.
 #[inline(always)]
-fn skip_array_scalars(buf: &[u8], start: &mut usize) -> bool {
+fn skip_array_scalars(buf: &[u8], first: u8, start: &mut usize) -> bool {
     let mut i = *start;
     let mut ret = true;
+    let mut c = first;
 
-    while i < buf.len() {
+    loop {
         // An element that opens a collection is not a scalar, so the scalar
         // attempt could only answer false and leave `i` where it is -- which
         // is the same state this break leaves. `skipCollection`'s stack is
         // what handles it, exactly as it does when the parse fails.
-        if at(buf, i).is_some_and(is_open_bracket) {
+        if is_open_bracket(c) || !any_scalar(buf, Some(c), &mut i) {
             break;
         }
-        if !any_scalar(buf, &mut i) {
-            break;
-        }
-        if !skip_space_and_comma(buf, &mut i) {
-            // After a scalar there must be either a comma with more content,
-            // or the closing bracket.
-            if at(buf, i) != Some(b']') {
-                ret = false;
+        match after_comma(buf, &mut i) {
+            Some(next) => c = next,
+            None => {
+                // After a scalar there must be either a comma with more
+                // content, or the closing bracket.
+                ret = at(buf, i) == Some(b']');
+                break;
             }
-            break;
         }
     }
 
@@ -664,39 +700,34 @@ fn skip_array_scalars(buf: &[u8], start: &mut usize) -> bool {
 #[inline(always)]
 fn skip_object_scalars(buf: &[u8], start: &mut usize) -> bool {
     let mut i = *start;
-    let mut ret = true;
 
-    while i < buf.len() {
+    loop {
         if !skip_string(buf, &mut i) {
-            ret = false;
-            break;
+            return false;
         }
-        skip_space(buf, &mut i);
-        if at(buf, i).is_some_and(|c| c != b':') {
-            ret = false;
-            break;
+        // The colon is nearly always the next byte, so it is asked for before
+        // the space that may stand in front of it.
+        if at(buf, i) != Some(b':') && token(buf, &mut i).is_some_and(|c| c != b':') {
+            return false;
         }
-        i = i.saturating_add(1);
-        skip_space(buf, &mut i);
+        i = i.wrapping_add(1);
+        let value = token(buf, &mut i);
 
         // A nested collection: hand back to `skipCollection`.
-        if at(buf, i).is_some_and(is_open_bracket) {
+        if value.is_some_and(is_open_bracket) {
             *start = i;
-            break;
+            return true;
         }
-        if !any_scalar(buf, &mut i) {
-            ret = false;
-            break;
+        if !any_scalar(buf, value, &mut i) {
+            return false;
         }
 
-        let comma = skip_space_and_comma(buf, &mut i);
+        let more = skip_space_and_comma(buf, &mut i);
         *start = i;
-        if !comma {
-            break;
+        if !more {
+            return true;
         }
     }
-
-    ret
 }
 
 /// `skipScalars`.
@@ -712,18 +743,14 @@ fn skip_object_scalars(buf: &[u8], start: &mut usize) -> bool {
 /// both. Neither is here.
 #[inline(always)]
 fn skip_scalars(buf: &[u8], start: &mut usize, close: u8) -> bool {
-    skip_space(buf, start);
-    let i = *start;
-    if i >= buf.len() {
+    let Some(c) = token(buf, start) else {
         return true;
-    }
-    let Some(c) = at(buf, i) else { return true };
-
+    };
     if c == close {
         return true;
     }
     if close == b']' {
-        skip_array_scalars(buf, start)
+        skip_array_scalars(buf, c, start)
     } else {
         skip_object_scalars(buf, start)
     }
