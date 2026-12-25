@@ -1,14 +1,16 @@
 //! rv32imac instruction rows for `rusty_rtos_json-core`.
 //!
-//! Twenty rows, each one shape of document or query, so a change that helps one
+//! Twenty-nine rows, each one shape of document or query, so a change that helps one
 //! shape and costs another shows both. Every row folds EVERY observable of
 //! every answer (status, offsets, lengths, kind) into its anchor, and every
 //! document and query goes in through `black_box`.
 //!
 //! * `v_*`  `validate`: compact and pretty documents, one row per token class,
-//!   deep nesting, and refusals.
+//!   deep nesting, and refusals. `v_spaced`, `v_tabs` and `v_python` are the
+//!   short runs of space that `v_pretty`, all wide indentation, does not have.
 //! * `q_*`  `search`: hits, misses, long keys, deep paths, array indices and
-//!   malformed queries.
+//!   malformed queries. The last six are small objects, where what a search
+//!   sets up before it starts is most of its cost.
 //! * `i_*`  `iterate` driven until it refuses.
 #![no_std]
 #![no_main]
@@ -27,6 +29,15 @@ const SHADOW: &[u8] = br#"{"state":{"desired":{"led":true,"fan":"auto","setpoint
 
 /// The same kind of document, indented, as a file on flash.
 const PRETTY: &[u8] = b"{\n    \"name\": \"kairos\",\n    \"network\": {\n        \"ssid\": \"lab\",\n        \"dhcp\": true,\n        \"dns\": [\n            \"1.1.1.1\",\n            \"9.9.9.9\"\n        ]\n    },\n    \"tasks\": [\n        {\n            \"id\": 1,\n            \"prio\": 5\n        },\n        {\n            \"id\": 2,\n            \"prio\": 3\n        }\n    ],\n    \"trace\": null\n}\n";
+
+/// One space around every token.
+const SPACED: &[u8] = br#"{ "a" : 1 , "b" : [ 1 , 2 , 3 ] , "c" : { "d" : true } }"#;
+
+/// Tabs for indentation and behind a colon, and CRLF line ends.
+const TABS: &[u8] = b"{\r\n\t\"a\":\t1,\r\n\t\"b\":\t[\r\n\t\t1,\r\n\t\t2\r\n\t],\r\n\t\"c\":\ttrue\r\n}\r\n";
+
+/// One space behind a colon and a comma: what Python's `json.dumps` writes.
+const PYTHON: &[u8] = br#"{"a": 1, "b": [1, 2, 3], "c": {"d": true}, "e": "x"}"#;
 
 const NUMBERS: &[u8] = br#"[0,7,-3,42,1700000012,3.14159,-0.001,1e9,6.02214076E+23,-1.5e-10,2147483647,0.5,100,-20,65535,12345678901234567890]"#;
 
@@ -85,6 +96,12 @@ const DEEPQ: &[&[u8]] = &[
     b"[0].a[0].a[0].a[0].a[0].a[0].a[0].a[0].a[0].a[0].a[0].a[0].a[0].a[0].a[0].a[0].a",
     b"[0].a[0].a[0].a[0].b",
 ];
+
+/// Eight empty strings, and three keys that are not there.
+const QUOTES: &[u8] = br#"{"a":"","b":"","c":"","d":"","e":"","f":"","g":"","h":""}"#;
+const QUOTESQ: &[&[u8]] = &[b"z", b"b\"", b"\x02"];
+/// The key asked for is no key, and stands as a value six times.
+const VALUES: &[u8] = br#"{"mode":"auto","fan":"auto","heat":"auto","cool":"auto","swing":"auto","led":"auto","x":1}"#;
 
 fn status(v: Validity) -> u64 {
     match v {
@@ -154,6 +171,9 @@ fn iterates(docs: &[&[u8]]) -> u64 {
 fn main() -> ! {
     row("v_shadow", || validates(&[SHADOW]));
     row("v_pretty", || validates(&[PRETTY]));
+    row("v_spaced", || validates(&[SPACED]));
+    row("v_tabs", || validates(&[TABS]));
+    row("v_python", || validates(&[PYTHON]));
     row("v_numbers", || validates(&[NUMBERS]));
     row("v_strings", || validates(&[STRINGS]));
     row("v_escapes", || validates(&[ESCAPES]));
@@ -170,6 +190,12 @@ fn main() -> ! {
     row("q_records", || searches(RECORDS, RECORDQ));
     row("q_pretty", || searches(PRETTY, PRETTYQ));
     row("q_deep", || searches(DEEP, DEEPQ));
+    row("q_empty", || searches(b"{}", &[b"b"]));
+    row("q_tinymiss", || searches(br#"{"a":1}"#, &[b"b"]));
+    row("q_tinyhit", || searches(br#"{"a":1}"#, &[b"a"]));
+    row("q_quotes", || searches(QUOTES, QUOTESQ));
+    row("q_values", || searches(VALUES, &[b"auto"]));
+    row("q_python", || searches(PYTHON, &[b"c.d", b"b[2]", b"e"]));
     row("i_objects", || iterates(&[SHADOW, LONGKEY, PRETTY]));
     row("i_arrays", || iterates(&[ARRAY, RECORDS, STRINGS, b"[]", b"42", b""]));
     pass()
