@@ -162,74 +162,61 @@ fn space_run(buf: &[u8], from: usize) -> usize {
     buf.len().wrapping_sub(rest.len())
 }
 
-/// `countHighBits`.
-const fn count_high_bits(c: u8) -> usize {
-    let mut n = c;
-    let mut i = 0usize;
-    while (n & 0x80) != 0 {
-        i = i.saturating_add(1);
-        n = (n & 0x7F) << 1;
-    }
-    i
+/// `10xxxxxx`: a continuation byte. As a signed byte, the lowest quarter.
+const fn is_continuation(c: u8) -> bool {
+    (c as i8) < -0x40
 }
 
-/// `shortestUTF8`: is this the shortest encoding of this value, and is the
-/// value a legal scalar?
+/// `skipUTF8MultiByte`: past one multi-byte sequence, or `from` if it is not a
+/// legal one.
 ///
-/// Rejecting an over-long encoding is a security property, not a nicety: the
-/// classic exploit is smuggling an ASCII character past a filter as a
-/// two-byte sequence.
-const fn shortest_utf8(length: usize, value: u32) -> bool {
-    let (min, max) = match length {
-        2 => (1u32 << 7, (1u32 << 11) - 1),
-        3 => (1u32 << 11, (1u32 << 16) - 1),
-        _ => (1u32 << 16, 0x10_FFFF),
-    };
-    value >= min && value <= max && (value < 0xD800 || value > 0xDFFF)
-}
-
-/// `skipUTF8MultiByte`.
+/// The C decodes the value and then asks whether the encoding was the shortest
+/// (`shortestUTF8`) and the value a legal scalar. Both answers are already in
+/// the first two bytes, so nothing is decoded here:
 ///
-/// Out of line on purpose. Inlined, its leading-bit count and its
-/// shortest-form table live inside [`skip_string`]'s frame and are paid for
-/// by every string, including the ones that are entirely ASCII. See the note
-/// on [`skip_escape`], which has to leave with it.
+/// * `C0`, `C1` and a second byte below `A0` after `E0`, or below `90` after
+///   `F0`, are the over-long forms. Refusing those is a security property and
+///   not a nicety: they smuggle an ASCII character past a filter.
+/// * a second byte from `A0` up after `ED` is a surrogate.
+/// * `F5` and up, or a second byte from `90` up after `F4`, is past U+10FFFF.
+///
+/// Out of line on purpose. Inlined, its registers are claimed in every frame
+/// that scans a string, including for the strings that are entirely ASCII. See
+/// the note on [`skip_escape`], which has to leave with it.
 #[inline(never)]
 fn skip_utf8_multibyte(buf: &[u8], from: usize) -> usize {
-    let mut i = from;
-    let Some(first) = at(buf, i) else {
+    let Some(lead) = at(buf, from) else {
         return from;
     };
-    // `> 0xC1` rejects the two over-long lead bytes; `< 0xF5` rejects
-    // anything above U+10FFFF.
-    if !(first > 0xC1 && first < 0xF5) {
+    let mut i = from.wrapping_add(1);
+    let Some(second) = at(buf, i) else {
+        return from;
+    };
+    if lead < 0xC2 || !is_continuation(second) {
         return from;
     }
-
-    let bit_count = count_high_bits(first);
-    let shift = 7usize.saturating_sub(bit_count);
-    let mut value = u32::from(first) & ((1u32 << shift).saturating_sub(1));
-
-    // The bit count is one greater than the number of continuation bytes.
-    let mut j = bit_count.saturating_sub(1);
-    while j > 0 {
-        i = i.saturating_add(1);
-        if i >= buf.len() {
-            break;
-        }
-        let Some(c) = at(buf, i) else { break };
-        // Continuation bytes must match 10xxxxxx.
-        if (c & 0xC0) != 0x80 {
-            break;
-        }
-        value = (value << 6) | u32::from(c & 0x3F);
-        j = j.saturating_sub(1);
+    i = i.wrapping_add(1);
+    if lead < 0xE0 {
+        return i;
     }
-
-    if j == 0 && shortest_utf8(bit_count, value) {
-        return i.saturating_add(1);
+    if !at(buf, i).is_some_and(is_continuation) {
+        return from;
     }
-    from
+    i = i.wrapping_add(1);
+    if lead < 0xF0 {
+        if (lead == 0xE0 && second < 0xA0) || (lead == 0xED && second >= 0xA0) {
+            return from;
+        }
+        return i;
+    }
+    if !at(buf, i).is_some_and(is_continuation)
+        || lead > 0xF4
+        || (lead == 0xF0 && second < 0x90)
+        || (lead == 0xF4 && second >= 0x90)
+    {
+        return from;
+    }
+    i.wrapping_add(1)
 }
 
 /// `NOT_A_HEX_CHAR`.
