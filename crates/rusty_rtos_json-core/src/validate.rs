@@ -97,16 +97,6 @@ const fn is_close_bracket(c: u8) -> bool {
     c == b'}' || c == b']'
 }
 
-/// `isMatchingBracket_`.
-///
-/// Both pairs are two apart in ASCII -- `[` `]` are 0x5B 0x5D and `{` `}`
-/// are 0x7B 0x7D -- so the distance answers first and the opener is checked
-/// only when it matches. That second test is what keeps this a predicate
-/// about brackets rather than about any two bytes two apart.
-const fn is_matching_bracket(open: u8, close: u8) -> bool {
-    open.wrapping_add(2) == close && is_open_bracket(open)
-}
-
 /// The byte at `i`, or `None` past the end. Every scanner reads through this,
 /// so "past the end" is a value rather than a panic.
 ///
@@ -721,7 +711,7 @@ fn skip_object_scalars(buf: &[u8], start: &mut usize) -> bool {
 /// while taking 1,105,466 off json-ir, and on `skip_collection` it costs
 /// both. Neither is here.
 #[inline(always)]
-fn skip_scalars(buf: &[u8], start: &mut usize, mode: u8) -> bool {
+fn skip_scalars(buf: &[u8], start: &mut usize, close: u8) -> bool {
     skip_space(buf, start);
     let i = *start;
     if i >= buf.len() {
@@ -729,76 +719,70 @@ fn skip_scalars(buf: &[u8], start: &mut usize, mode: u8) -> bool {
     }
     let Some(c) = at(buf, i) else { return true };
 
-    if mode == b'[' {
-        if c != b']' {
-            return skip_array_scalars(buf, start);
-        }
-    } else if c != b'}' {
-        return skip_object_scalars(buf, start);
+    if c == close {
+        return true;
     }
-    true
+    if close == b']' {
+        skip_array_scalars(buf, start)
+    } else {
+        skip_object_scalars(buf, start)
+    }
 }
 
 /// `skipCollection`: the explicit stack that replaces recursion.
+///
+/// The C stacks OPENERS and asks, at each closing bracket, whether the two
+/// match. This stacks the closing bracket each level is waiting for, with the
+/// innermost one in `close`: `isMatchingBracket_` is then one comparison, and
+/// so is the test for an empty collection. Both pairs are two apart in ASCII
+/// -- `[` `]` are 0x5B 0x5D and `{` `}` are 0x7B 0x7D -- so the closer is the
+/// opener plus two.
 pub(crate) fn skip_collection(buf: &[u8], start: &mut usize) -> Validity {
-    let mut ret = Validity::Partial;
+    // The closers of the enclosing levels; the innermost is in `close`.
     let mut stack = [0u8; MAX_DEPTH];
-    // `int16_t depth = -1`, as a count so there is no negative index: zero
-    // is the C's -1, and level `d` is count `d + 1`. Carrying it as an
-    // `Option` instead meant testing a discriminant before every use of it.
     let mut depth = 0usize;
+    // Outside every level nothing closes. A NUL in the input does equal this,
+    // and the depth test below refuses it.
+    let mut close = 0u8;
     let mut i = *start;
+    let mut ret = Validity::Partial;
 
-    while i < buf.len() {
-        let Some(c) = at(buf, i) else { break };
-        i = i.saturating_add(1);
-
-        match c {
-            b'{' | b'[' => {
-                // The count is the index of the slot about to be filled.
-                let next = depth;
-                if next >= MAX_DEPTH {
-                    ret = Validity::MaxDepthExceeded;
+    while let Some(c) = at(buf, i) {
+        i = i.wrapping_add(1);
+        if c == close {
+            if depth < 2 {
+                ret = if depth == 1 {
+                    Validity::Valid
                 } else {
-                    depth = next.saturating_add(1);
-                    if let Some(slot) = stack.get_mut(next) {
-                        *slot = c;
-                    }
-                    if !skip_scalars(buf, &mut i, c) {
-                        ret = Validity::Illegal;
-                    }
-                }
+                    Validity::Illegal
+                };
+                break;
             }
-            b'}' | b']' => {
-                let d = depth.saturating_sub(1);
-                let open = stack.get(d).copied().unwrap_or(0);
-                // The nested case: close one level and carry on.
-                if depth > 1 && d < MAX_DEPTH && is_matching_bracket(open, c) {
-                    let outer = d.saturating_sub(1);
-                    depth = outer.saturating_add(1);
-                    let mode = stack.get(outer).copied().unwrap_or(0);
-                    if skip_space_and_comma(buf, &mut i) {
-                        if !skip_scalars(buf, &mut i, mode) {
-                            ret = Validity::Illegal;
-                        }
-                    } else if at(buf, i).is_some_and(|n| !is_matching_bracket(mode, n)) {
-                        // After closing a nested collection with no comma, the
-                        // only legal next byte is the outer collection's own
-                        // close.
-                        ret = Validity::Illegal;
-                    }
-                } else {
-                    ret = if depth == 1 && is_matching_bracket(open, c) {
-                        Validity::Valid
-                    } else {
-                        Validity::Illegal
-                    };
+            depth = depth.wrapping_sub(1);
+            close = stack.get(depth).copied().unwrap_or(0);
+            if !skip_space_and_comma(buf, &mut i) {
+                // After closing a nested collection with no comma, the only
+                // legal next byte is the outer collection's own close.
+                if at(buf, i).is_some_and(|n| n != close) {
+                    ret = Validity::Illegal;
+                    break;
                 }
+                continue;
             }
-            _ => ret = Validity::Illegal,
+        } else if is_open_bracket(c) {
+            let Some(slot) = stack.get_mut(depth) else {
+                ret = Validity::MaxDepthExceeded;
+                break;
+            };
+            *slot = close;
+            depth = depth.wrapping_add(1);
+            close = c.wrapping_add(2);
+        } else {
+            ret = Validity::Illegal;
+            break;
         }
-
-        if ret != Validity::Partial {
+        if !skip_scalars(buf, &mut i, close) {
+            ret = Validity::Illegal;
             break;
         }
     }
