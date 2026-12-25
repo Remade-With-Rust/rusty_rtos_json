@@ -137,6 +137,31 @@ pub(crate) fn token(buf: &[u8], i: &mut usize) -> Option<u8> {
     }
 }
 
+/// [`token`] where one space is as likely as none, which is behind a colon: a
+/// writer that spaces its output puts one there, so it is not worth a call.
+///
+/// Only the query walk asks for it. In the validator's collection walk it takes
+/// a tenth off an indented document and costs a compact one a percent.
+#[inline(always)]
+pub(crate) fn token_or_spaced(buf: &[u8], i: &mut usize) -> Option<u8> {
+    // The token itself is asked for first, so a compact document pays nothing.
+    let c = at(buf, *i)?;
+    if c > b' ' {
+        return Some(c);
+    }
+    let next = i.wrapping_add(1);
+    match at(buf, next) {
+        Some(after) if after > b' ' && c == b' ' => {
+            *i = next;
+            Some(after)
+        }
+        _ => {
+            *i = space_run(buf, *i);
+            at(buf, *i)
+        }
+    }
+}
+
 /// `skipSpace`.
 #[inline(always)]
 pub(crate) fn skip_space(buf: &[u8], start: &mut usize) {

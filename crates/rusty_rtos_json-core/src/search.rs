@@ -34,7 +34,7 @@
 
 use crate::validate::{
     Validity, at, skip_any_scalar, skip_collection, skip_digits_value, skip_space,
-    skip_space_and_comma, skip_string, token,
+    skip_space_and_comma, skip_string, token, token_or_spaced,
 };
 
 /// `JSON_QUERY_KEY_SEPARATOR`, the character between the parts of a query.
@@ -191,7 +191,7 @@ fn pair_value(buf: &[u8], start: &mut usize) -> Option<(usize, usize)> {
         return None;
     }
     *start = start.wrapping_add(1);
-    skip_space(buf, start);
+    token_or_spaced(buf, start);
     next_value(buf, start)
 }
 
