@@ -571,7 +571,17 @@ pub fn iterate<'a>(
     let Some(first) = at(buf, value) else {
         return Err(Stopped::Exhausted);
     };
-    if next_value(buf, &mut i).is_none() {
+    // As in `array_search`: a scalar in line, and a lent cursor for the rest.
+    let found = match first {
+        b'{' | b'[' => {
+            let mut end = i;
+            let valid = skip_collection(buf, &mut end) == Validity::Valid;
+            i = end;
+            valid
+        }
+        _ => any_scalar(buf, Some(first), &mut i),
+    };
+    if !found {
         return Err(Stopped::Exhausted);
     }
 
