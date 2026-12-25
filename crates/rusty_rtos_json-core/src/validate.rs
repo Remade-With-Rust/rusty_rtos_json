@@ -149,7 +149,9 @@ pub(crate) fn skip_space(buf: &[u8], start: &mut usize) {
 /// time and one bound covers both.
 #[inline(never)]
 fn space_run(buf: &[u8], from: usize) -> usize {
-    let mut rest = buf.get(from..).unwrap_or(&[]);
+    let Some(mut rest) = buf.get(from..) else {
+        return from;
+    };
     while let [c, tail @ ..] = rest {
         if *c != b' ' && (*c > b' ' || !is_space(*c)) {
             break;
