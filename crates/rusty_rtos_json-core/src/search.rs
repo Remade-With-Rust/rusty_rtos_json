@@ -227,74 +227,69 @@ fn next_key_value_pair(buf: &[u8], start: &mut usize) -> Option<(usize, usize, u
     Some((key, key_length, value, value_length))
 }
 
-/// Could the key `key` match ANY pair in `hay`? A cheap proof of absence.
+/// Where `key` next stands in quotes at or after `from`: the index of its first
+/// byte, or `None` when no key from there on can match.
 ///
-/// `object_search` matches a key by comparing RAW bytes -- it never unescapes
-/// one -- and the slice it compares is the content between a pair of quotes.
-/// So a matching key means the bytes `"key"`, quotes included, appear
-/// contiguously in the buffer. The converse is what this exploits: **if they
-/// do not appear, no key can match**, and the walk can only answer
-/// `NotFound::Missing`.
+/// [`object_search`] matches a key by its RAW bytes -- it never unescapes one --
+/// and those bytes stand between a pair of quotes. So a matching key means the
+/// bytes `"key"`, quotes included, are in the buffer. Where they are not,
+/// no key matches and the walk can only answer `NotFound::Missing`. That is a
+/// PROOF and not a prediction, so it cannot change an answer, only reach the
+/// same one sooner.
 ///
-/// That makes this a PROOF, not a prediction. It cannot change an answer, only
-/// reach the same one sooner, which is what lets it be on by default in a
-/// crate whose whole claim is byte-identity with coreJSON.
+/// # It reads one byte in every few
 ///
-/// It is anchored on the opening quote rather than on the key's first byte,
-/// because the quote is what makes the argument above sound; the slice
-/// comparison then rejects almost every candidate on its first byte anyway.
-///
-/// # Anchored on the key's first byte, not on the quote
-///
-/// The first cut walked `hay.windows(need)` and compared each window. It was
-/// correct and it cost 41% of what the gate had just saved: a `windows`
-/// iterator builds a slice per position, and the slice equality fell out to a
-/// `memcmp` CALL at every one of them. In JSON a quote is one of the most
-/// common bytes there is, so anchoring on it rejects almost nothing before
-/// paying for the compare.
-///
-/// A key's first byte is a letter far more often than not, so anchoring there
-/// rejects nearly every position on a single comparison, and the quote either
-/// side is then checked on the two bytes that bracket a hit.
-#[inline]
-fn key_bytes_present(hay: &[u8], key: &[u8]) -> bool {
-    // An empty key part cannot reach here -- `skip_query_part` answers `None`
-    // and the caller has already returned `BadQuery` -- but proving nothing is
-    // the safe answer rather than a panic if it ever does.
-    let Some(&first) = key.first() else {
-        return true;
-    };
-    let klen = key.len();
+/// This is Horspool's search. It looks at the byte where the closing quote
+/// would be; a byte that is nowhere in `"key"` rules out every place the key
+/// could start up to there, and any other moves it on to line up with its last
+/// place in the key. The low five bits stand for the byte, which can only make
+/// a step shorter, and only the last [`KEY_TAIL`] bytes of a key are entered,
+/// so a long key is cheap to enter.
+#[inline(never)]
+fn next_key(hay: &[u8], from: usize, key: &[u8]) -> Option<usize> {
+    const SLOTS: usize = 32;
+    const SLOT: u8 = 31;
+    /// More than this is not worth entering, and it keeps a step in a byte.
+    const KEY_TAIL: usize = 8;
 
-    // The key's own first byte sits one past an opening quote and `klen` bytes
-    // before a closing one, so it can start no earlier than 1 and no later
-    // than `len - klen - 1`. `checked_sub` answering `None` means the buffer
-    // is too short to hold the pattern at all, which is absence.
-    let Some(limit) = hay.len().checked_sub(klen.saturating_add(1)) else {
-        return false;
+    let tail = key.get(key.len().saturating_sub(KEY_TAIL)..)?;
+    // From the closing quote back to the last byte of the key is one, to the
+    // first byte of the tail `whole`, and to the opening quote one more. That
+    // last one only stands there when the tail is the whole key.
+    let whole = tail.len() as u8;
+    let quote = whole.wrapping_add(1);
+    let mut steps = [quote.wrapping_add(u8::from(tail.len() == key.len())); SLOTS];
+    // `SLOT` keeps every index below `SLOTS`.
+    #[allow(clippy::indexing_slicing)]
+    let slot = |steps: &mut [u8; SLOTS], c: u8, step: u8| {
+        core::mem::replace(&mut steps[usize::from(c & SLOT)], step)
     };
+    let mut step = whole;
+    for &c in tail {
+        slot(&mut steps, c, step);
+        step = step.wrapping_sub(1);
+    }
+    // Zero marks the byte that may be the closing quote.
+    let onward = slot(&mut steps, b'"', 0).min(quote);
 
-    // ONE pass, one iterator. The first cut re-sliced `hay` and built a fresh
-    // `position` iterator after every candidate, which put 34.8% of the
-    // remaining total into `slice/iter` and `ptr/non_null` -- iterator setup,
-    // not scanning. A common first byte made that happen often.
-    //
-    // `i` indexes a window starting at 1, so the key would start at `i + 1`
-    // and `i` is itself the byte that has to be the opening quote.
-    let Some(window) = hay.get(1..=limit) else {
-        return false;
-    };
-    window.iter().enumerate().any(|(i, &b)| {
-        // The arithmetic wraps rather than saturates, and cannot: `i` is below
-        // `window.len()`, which is `limit`, and `limit + klen` is `len - 1` by
-        // the `checked_sub` above. Saturating here would cost a conditional
-        // move on every byte of every document to protect a case the bounds
-        // already exclude -- the rule the rest of this file follows.
-        b == first
-            && hay.get(i) == Some(&b'"')
-            && hay.get(i.wrapping_add(1).wrapping_add(klen)) == Some(&b'"')
-            && hay.get(i.wrapping_add(1)..i.wrapping_add(1).wrapping_add(klen)) == Some(key)
-    })
+    let mut end = from.wrapping_add(1).wrapping_add(key.len());
+    loop {
+        #[allow(clippy::indexing_slicing)]
+        let step = steps[usize::from(at(hay, end)? & SLOT)];
+        end = end.wrapping_add(usize::from(step));
+        if step == 0 {
+            let start = end.wrapping_sub(key.len());
+            if at(hay, end) == Some(b'"')
+                && at(hay, start.wrapping_sub(1)) == Some(b'"')
+                && hay
+                    .get(start..end)
+                    .is_some_and(|found| found.iter().eq(key))
+            {
+                return Some(start);
+            }
+            end = end.wrapping_add(usize::from(onward));
+        }
+    }
 }
 
 /// `objectSearch`: the value for a key, by walking the pairs in order.
@@ -465,7 +460,7 @@ fn multi_search(buf: &[u8], query: &[u8]) -> Result<(usize, usize), NotFound> {
             // applies at every depth: each part searches the sub-buffer the
             // last one found, which is a sub-slice of the whole, so absence
             // there is proof for that part too.
-            if key_bytes_present(sub, key) {
+            if next_key(sub, 0, key).is_some() {
                 object_search(sub, key)
             } else {
                 None
@@ -795,5 +790,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// [`next_key`] against the plain reading of its contract, over an alphabet
+    /// whose bytes share their low five bits with the quote.
+    #[test]
+    fn the_key_search_agrees_with_a_plain_scan() {
+        const ALPHABET: [u8; 6] = [b'"', b'"', b'b', b'B', 0x02, b'a'];
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut draw = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % n
+        };
+        let mut found = 0u32;
+        for round in 0..200_000usize {
+            let mut hay = [b'a'; 40];
+            for b in &mut hay {
+                *b = ALPHABET.get(draw(6)).copied().unwrap_or(b'a');
+            }
+            let hay = hay.get(..draw(41)).unwrap_or(&[]);
+            let mut key = [0u8; 12];
+            for b in &mut key {
+                *b = ALPHABET.get(draw(6)).copied().unwrap_or(b'a');
+            }
+            let klen = 1 + round % 12;
+            // Half of the keys are cut from the buffer, or long ones never hit.
+            let cut = draw(41);
+            let key = match hay.get(cut..cut + klen) {
+                Some(cut) if round & 16 == 0 => cut,
+                _ => key.get(..klen).unwrap_or(&[]),
+            };
+            let from = draw(6);
+            let plain = (from + 1..hay.len()).find(|&i| {
+                hay.get(i - 1) == Some(&b'"')
+                    && hay.get(i + klen) == Some(&b'"')
+                    && hay.get(i..i + klen) == Some(key)
+            });
+            assert_eq!(next_key(hay, from, key), plain, "{hay:?} {from} {key:?}");
+            found += u32::from(plain.is_some());
+        }
+        assert!(found > 1_000, "only {found} keys were ever there");
     }
 }
