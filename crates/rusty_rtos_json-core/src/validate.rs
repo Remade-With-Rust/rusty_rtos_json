@@ -278,34 +278,21 @@ static HEX: [u8; 256] = build_hex();
 
 /// Set in [`HEX`] for the eight bytes that make a two-byte escape after a
 /// backslash. A hex value uses the low five bits, so this rides in the same
-/// table, which does not grow. [`hex_to_int`] masks it off.
+/// table, which does not grow.
 const ESCAPE_LETTER: u8 = 0x80;
 
-/// Whether `\c` is a two-byte escape.
-#[inline]
-fn is_escape_letter(c: u8) -> bool {
-    HEX.get(c as usize)
-        .is_some_and(|class| class & ESCAPE_LETTER != 0)
-}
-
-/// `hexToInt`, as one load.
+/// `hexToInt`, as one load: the hex value in the low five bits, and
+/// [`ESCAPE_LETTER`].
 ///
 /// The three range arms this replaces cost a comparison pair each, and a
-/// `\uXXXX` pays them four times -- eight across a surrogate pair. `json-ir`
-/// put **7.6%** of its whole total in `skip_hex_escape`.
-///
-/// That share is why fifteen earlier wins in this file went straight past it:
-/// they were all measured on `search-ir`, whose documents carry no hex escape
-/// at all, so the function was never once hot in the instrument being read.
+/// `\uXXXX` pays them four times -- eight across a surrogate pair. That went
+/// unseen while the only instrument was one whose documents carry no escape.
 #[inline]
-fn hex_to_int(c: u8) -> u8 {
-    match HEX.get(c as usize) {
-        Some(class) => *class & 0x1F,
-        // `u8 as usize` is below 256 and the table is 256 long, so this arm
-        // is unreachable. Answering "not a hex char" rather than panicking is
-        // what keeps this crate's no-panic property a property.
-        None => NOT_A_HEX_CHAR,
-    }
+fn hex_class(c: u8) -> u8 {
+    // `u8 as usize` is below 256 and the table is 256 long, so the fallback is
+    // unreachable. Answering "not a hex char" rather than panicking is what
+    // keeps this crate's no-panic property a property.
+    HEX.get(c as usize).copied().unwrap_or(NOT_A_HEX_CHAR)
 }
 
 /// The top two of the four hex digits of the `\uXXXX` at `escape`, or `None`
@@ -325,12 +312,10 @@ fn hex_to_int(c: u8) -> u8 {
 #[inline(always)]
 fn hex_digits(buf: &[u8], escape: usize) -> Option<u8> {
     let [_, _, a, b, c, d, _] = buf.get(escape..)?.first_chunk::<7>()?;
-    // Read straight from the table: `ESCAPE_LETTER` is not the bit tested
-    // here, the shift drops it from the first digit and the mask from the
-    // second. `b` and `f` carry it.
-    let class = |c: &u8| HEX.get(*c as usize).copied().unwrap_or(NOT_A_HEX_CHAR);
-    let (a, b) = (class(a), class(b));
-    if (a | b | class(c) | class(d)) & NOT_A_HEX_CHAR != 0 {
+    // `b` and `f` carry `ESCAPE_LETTER` too. It is not the bit tested here, and
+    // the shift drops it from the first digit and the mask from the second.
+    let (a, b) = (hex_class(*a), hex_class(*b));
+    if (a | b | hex_class(*c) | hex_class(*d)) & NOT_A_HEX_CHAR != 0 {
         return None;
     }
     Some((a << 4) | (b & 0xF))
@@ -370,7 +355,7 @@ fn skip_hex_escape(buf: &[u8], from: usize) -> usize {
 fn skip_escape(buf: &[u8], from: usize) -> usize {
     match at(buf, from.wrapping_add(1)) {
         Some(b'u') => skip_hex_escape(buf, from),
-        Some(c) if is_escape_letter(c) => from.wrapping_add(2),
+        Some(c) if hex_class(c) & ESCAPE_LETTER != 0 => from.wrapping_add(2),
         _ => from,
     }
 }
@@ -501,7 +486,7 @@ pub(crate) fn skip_digits_value(buf: &[u8], start: &mut usize) -> Option<i32> {
         }
 
         if value > -1 {
-            let n = i32::from(hex_to_int(c));
+            let n = i32::from(c & 0xF);
             value = if value <= MAX_FACTOR {
                 value.saturating_mul(10).saturating_add(n)
             } else {
@@ -519,72 +504,63 @@ pub(crate) fn skip_digits_value(buf: &[u8], start: &mut usize) -> Option<i32> {
     None
 }
 
-/// `skipDigits` with `outValue == NULL`. The C skips only the accumulation,
-/// never the scan, so this is the same walk with the answer thrown away.
-fn skip_digits(buf: &[u8], start: &mut usize) -> bool {
-    skip_digits_value(buf, start).is_some()
-}
-
-/// `skipDecimals`. Note it advances `start` only when digits FOLLOW the dot,
-/// so `1.` leaves the cursor on the dot and the document fails later.
-fn skip_decimals(buf: &[u8], start: &mut usize) {
-    let mut i = *start;
-    if at(buf, i) == Some(b'.') {
-        i = i.saturating_add(1);
-        if skip_digits(buf, &mut i) {
-            *start = i;
-        }
-    }
-}
-
-/// `skipExponent`. Same shape as [`skip_decimals`]: a bare `e` does not
-/// advance, so `1e` fails.
-fn skip_exponent(buf: &[u8], start: &mut usize) {
-    let mut i = *start;
-    if matches!(at(buf, i), Some(b'e' | b'E')) {
-        i = i.saturating_add(1);
-        if matches!(at(buf, i), Some(b'-' | b'+')) {
-            i = i.saturating_add(1);
-        }
-        if skip_digits(buf, &mut i) {
-            *start = i;
-        }
-    }
-}
-
-/// `skipNumber`.
-///
-/// In line on purpose. It reaches the scalar dispatch already knowing the
-/// first byte is `-` or a digit, and out of line it re-read that byte behind
-/// a call and a frame, 90,900 times. `skipDecimals`, `skipExponent` and the
-/// digit walk all fold into it, so the frame it was paying for is the whole
-/// number scanner's.
+/// `skipDigits` with `outValue == NULL`: the end of the digits at `from`, which
+/// is `from` when there are none.
 #[inline(always)]
-fn skip_number(buf: &[u8], start: &mut usize) -> bool {
-    let mut i = *start;
-    let mut ret = false;
-
-    if at(buf, i) == Some(b'-') {
-        i = i.saturating_add(1);
+fn digits_end(buf: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while at(buf, i).is_some_and(is_digit) {
+        i = i.wrapping_add(1);
     }
+    i
+}
 
-    if i < buf.len() {
-        // JSON disallows superfluous leading zeroes, so a leading zero is a
-        // whole integer part on its own.
-        if at(buf, i) == Some(b'0') {
-            ret = true;
-            i = i.saturating_add(1);
-        } else {
-            ret = skip_digits(buf, &mut i);
+/// `skipNumber`, with `skipDecimals` and `skipExponent` in it.
+///
+/// `first` is the byte at `*start`, a `-` or a digit, which chose this scanner.
+///
+/// JSON disallows superfluous leading zeroes, so a leading zero is a whole
+/// integer part on its own. The dot and the exponent marker are consumed only
+/// when digits FOLLOW them, so `1.` leaves the cursor on the dot, `1e` on the
+/// `e`, and the document fails there.
+///
+/// In line on purpose: out of line it pays a call and a frame for every
+/// number.
+#[inline(always)]
+fn skip_number(buf: &[u8], first: u8, start: &mut usize) -> bool {
+    let mut i = *start;
+    let mut c = Some(first);
+    if first == b'-' {
+        i = i.wrapping_add(1);
+        c = at(buf, i);
+    }
+    i = i.wrapping_add(1);
+    match c {
+        Some(b'0') => {}
+        Some(b'1'..=b'9') => i = digits_end(buf, i),
+        _ => return false,
+    }
+    let mut next = at(buf, i);
+    if next == Some(b'.') {
+        let digits = i.wrapping_add(1);
+        let end = digits_end(buf, digits);
+        if end > digits {
+            i = end;
+            next = at(buf, i);
         }
     }
-
-    if ret {
-        skip_decimals(buf, &mut i);
-        skip_exponent(buf, &mut i);
-        *start = i;
+    if matches!(next, Some(b'e' | b'E')) {
+        let mut digits = i.wrapping_add(1);
+        if matches!(at(buf, digits), Some(b'-' | b'+')) {
+            digits = digits.wrapping_add(1);
+        }
+        let end = digits_end(buf, digits);
+        if end > digits {
+            i = end;
+        }
     }
-    ret
+    *start = i;
+    true
 }
 
 /// `skipAnyScalar`, out of line. The callers that want it in line call
@@ -635,7 +611,7 @@ fn any_scalar(buf: &[u8], first: Option<u8>, start: &mut usize) -> bool {
         Some(b't') => skip_literal(buf, start, b"true"),
         Some(b'f') => skip_literal(buf, start, b"false"),
         Some(b'n') => skip_literal(buf, start, b"null"),
-        Some(b'-' | b'0'..=b'9') => skip_number(buf, start),
+        Some(c @ (b'-' | b'0'..=b'9')) => skip_number(buf, c, start),
         _ => false,
     }
 }
@@ -895,7 +871,7 @@ mod tests {
     fn the_hex_table_is_the_rule_for_every_one_of_the_256_bytes() {
         for c in 0..=u8::MAX {
             assert_eq!(
-                hex_to_int(c),
+                hex_class(c) & 0x1F,
                 hex_value(c),
                 "the table and the rule disagree about {c:#04x}"
             );
@@ -908,7 +884,7 @@ mod tests {
     /// thing to get wrong by one.
     #[test]
     fn exactly_twenty_two_bytes_are_hex_digits() {
-        let hex = (0..=u8::MAX).filter(|c| hex_to_int(*c) != NOT_A_HEX_CHAR);
+        let hex = (0..=u8::MAX).filter(|c| hex_class(*c) & 0x1F != NOT_A_HEX_CHAR);
         assert_eq!(hex.count(), 22, "10 digits plus a-f plus A-F");
     }
 
