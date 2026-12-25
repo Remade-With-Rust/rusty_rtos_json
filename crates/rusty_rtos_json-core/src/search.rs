@@ -226,6 +226,11 @@ fn next_key(hay: &[u8], from: usize, key: &[u8]) -> Option<usize> {
     /// More than this is not worth entering, and it keeps a step in a byte.
     const KEY_TAIL: usize = 8;
 
+    // The last pair of an object leaves no room for another key, and an object
+    // of one pair is common. It is not worth entering the key to find that out.
+    if from.wrapping_add(1).wrapping_add(key.len()) >= hay.len() {
+        return None;
+    }
     let tail = key.get(key.len().saturating_sub(KEY_TAIL)..)?;
     // From the closing quote back to the last byte of the key is one, to the
     // first byte of the tail `whole`, and to the opening quote one more. That
@@ -301,7 +306,9 @@ fn object_search(buf: &[u8], query: &[u8]) -> Option<(usize, usize)> {
             next = if same {
                 key
             } else {
-                next_key(buf, end, query)?
+                // Between this key's closing quote and the next key's opening
+                // one stand a colon, a value and a comma: three bytes or more.
+                next_key(buf, end.wrapping_add(4), query)?
             };
         }
         if !skip_colon(buf, &mut i) {
@@ -813,5 +820,85 @@ mod tests {
             found += u32::from(plain.is_some());
         }
         assert!(found > 1_000, "only {found} keys were ever there");
+    }
+
+    /// `objectSearch` as the C has it: every key compared, nothing looked for.
+    fn plain_object_search(buf: &[u8], query: &[u8]) -> Option<(usize, usize)> {
+        let mut i = 0usize;
+        if token(buf, &mut i) != Some(b'{') {
+            return None;
+        }
+        i = i.wrapping_add(1);
+        skip_space(buf, &mut i);
+        loop {
+            let key = i.wrapping_add(1);
+            if !skip_string(buf, &mut i) {
+                return None;
+            }
+            let same = buf.get(key..i.wrapping_sub(1)) == Some(query);
+            if !skip_colon(buf, &mut i) {
+                return None;
+            }
+            let found = next_value(buf, &mut i)?;
+            if same {
+                return Some(found);
+            }
+            if !skip_space_and_comma(buf, &mut i) {
+                return None;
+            }
+        }
+    }
+
+    /// What is ruled out early was never there: small objects put together from
+    /// pieces, most of them broken somewhere, answer as the plain walk does.
+    #[test]
+    fn a_search_that_skips_ahead_agrees_with_the_plain_walk() {
+        const PIECES: [&[u8]; 16] = [
+            b"\"a\":",
+            b"\"a\":",
+            b"\"b\":",
+            b"\"bb\":",
+            b"\"abab\":",
+            b"1",
+            b"\"a\"",
+            b"\"\"",
+            b"\"b\"",
+            b"{\"a\":2}",
+            b"[\"b\"]",
+            b",",
+            b",",
+            b",",
+            b" ",
+            b"}",
+        ];
+        const KEYS: [&[u8]; 7] = [b"a", b"b", b"bb", b"abab", b"c", b"\"", b":"];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut draw = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % n
+        };
+        let mut found = 0u32;
+        for round in 0..200_000usize {
+            let mut doc = vec![b'{'];
+            for k in 0..draw(24) {
+                // Half are in the order that is legal, up to the odd piece.
+                let piece = match (round & 1, k % 3) {
+                    (0, _) => draw(16),
+                    _ if draw(24) == 0 => draw(16),
+                    (_, 0) => draw(5),
+                    (_, 1) => 5 + draw(6),
+                    _ => 11,
+                };
+                doc.extend_from_slice(PIECES.get(piece).copied().unwrap_or(b""));
+            }
+            for key in KEYS {
+                let plain = plain_object_search(&doc, key);
+                assert_eq!(object_search(&doc, key), plain, "{doc:?} {key:?}");
+                found += u32::from(plain.is_some());
+            }
+        }
+        assert!(found > 50_000, "only {found} keys were ever there");
     }
 }
