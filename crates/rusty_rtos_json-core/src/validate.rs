@@ -410,47 +410,87 @@ fn skip_escape(buf: &[u8], from: usize) -> usize {
     i
 }
 
+/// Whether a byte ends a run of ordinary string bytes: the closing quote, an
+/// escape, a control character, or the first byte of a multi-byte sequence.
+///
+/// As a signed byte, both the control characters and everything from 0x80 up
+/// are below a space, so one comparison covers the two.
+#[inline(always)]
+const fn ends_run(c: u8) -> bool {
+    (c as i8) < b' ' as i8 || c == b'"' || c == b'\\'
+}
+
 /// `skipString`.
+#[inline(always)]
 pub(crate) fn skip_string(buf: &[u8], start: &mut usize) -> bool {
-    let mut i = *start;
-    let mut ret = false;
+    at(buf, *start) == Some(b'"') && string_body(buf, start)
+}
 
-    if at(buf, i) == Some(b'"') {
-        i = i.saturating_add(1);
-        while i < buf.len() {
-            match at(buf, i) {
-                Some(b'"') => {
-                    ret = true;
-                    i = i.saturating_add(1);
-                    break;
-                }
-                Some(b'\\') => {
-                    let next = skip_escape(buf, i);
-                    if next == i {
-                        break;
-                    }
-                    i = next;
-                }
-                // An unescaped control character is not allowed.
-                Some(c) if is_cntrl(c) => break,
-                // `skipUTF8`: an ASCII byte is its own encoding.
-                Some(c) if is_ascii(c) => i = i.saturating_add(1),
-                Some(_) => {
-                    let next = skip_utf8_multibyte(buf, i);
-                    if next == i {
-                        break;
-                    }
-                    i = next;
-                }
-                None => break,
+/// The body of [`skip_string`], once the caller has read the opening quote.
+///
+/// Ordinary bytes go eight to a bound. The byte that ends a run, and the last
+/// few bytes of the document, take the arms below one at a time. The eight
+/// are written out because the same loop through `position`, or over copied
+/// bytes, measured as giving most of the gain back.
+///
+/// In line on purpose: a call per string costs more than it saves on every
+/// document with short keys.
+#[inline(always)]
+fn string_body(buf: &[u8], start: &mut usize) -> bool {
+    let mut i = start.wrapping_add(1);
+    loop {
+        while let Some([a, b, c, d, e, f, g, h]) = buf.get(i..).and_then(<[u8]>::first_chunk::<8>) {
+            if ends_run(*a) {
+                break;
             }
+            if ends_run(*b) {
+                i = i.wrapping_add(1);
+                break;
+            }
+            if ends_run(*c) {
+                i = i.wrapping_add(2);
+                break;
+            }
+            if ends_run(*d) {
+                i = i.wrapping_add(3);
+                break;
+            }
+            if ends_run(*e) {
+                i = i.wrapping_add(4);
+                break;
+            }
+            if ends_run(*f) {
+                i = i.wrapping_add(5);
+                break;
+            }
+            if ends_run(*g) {
+                i = i.wrapping_add(6);
+                break;
+            }
+            if ends_run(*h) {
+                i = i.wrapping_add(7);
+                break;
+            }
+            i = i.wrapping_add(8);
         }
+        let next = match at(buf, i) {
+            Some(b'"') => {
+                *start = i.wrapping_add(1);
+                return true;
+            }
+            Some(b'\\') => skip_escape(buf, i),
+            // An unescaped control character is not allowed.
+            Some(c) if is_cntrl(c) => return false,
+            // `skipUTF8`: an ASCII byte is its own encoding.
+            Some(c) if is_ascii(c) => i.wrapping_add(1),
+            Some(_) => skip_utf8_multibyte(buf, i),
+            None => return false,
+        };
+        if next == i {
+            return false;
+        }
+        i = next;
     }
-
-    if ret {
-        *start = i;
-    }
-    ret
 }
 
 /// `skipLiteral`.
@@ -626,7 +666,7 @@ fn any_scalar(buf: &[u8], first: Option<u8>, start: &mut usize) -> bool {
     //
     // `first` is the byte at `*start`, which every caller has just read.
     match first {
-        Some(b'"') => skip_string(buf, start),
+        Some(b'"') => string_body(buf, start),
         Some(b't') => skip_literal(buf, start, b"true"),
         Some(b'f') => skip_literal(buf, start, b"false"),
         Some(b'n') => skip_literal(buf, start, b"null"),
@@ -698,11 +738,12 @@ fn skip_array_scalars(buf: &[u8], first: u8, start: &mut usize) -> bool {
 /// In line on purpose; see [`skip_array_scalars`]. Worth -2,550,612 on
 /// search-ir on its own and -598,770 on json-ir.
 #[inline(always)]
-fn skip_object_scalars(buf: &[u8], start: &mut usize) -> bool {
+fn skip_object_scalars(buf: &[u8], first: u8, start: &mut usize) -> bool {
     let mut i = *start;
+    let mut c = first;
 
     loop {
-        if !skip_string(buf, &mut i) {
+        if c != b'"' || !string_body(buf, &mut i) {
             return false;
         }
         // The colon is nearly always the next byte, so it is asked for before
@@ -722,11 +763,12 @@ fn skip_object_scalars(buf: &[u8], start: &mut usize) -> bool {
             return false;
         }
 
-        let more = skip_space_and_comma(buf, &mut i);
+        let next = after_comma(buf, &mut i);
         *start = i;
-        if !more {
+        let Some(next) = next else {
             return true;
-        }
+        };
+        c = next;
     }
 }
 
@@ -752,7 +794,7 @@ fn skip_scalars(buf: &[u8], start: &mut usize, close: u8) -> bool {
     if close == b']' {
         skip_array_scalars(buf, c, start)
     } else {
-        skip_object_scalars(buf, start)
+        skip_object_scalars(buf, c, start)
     }
 }
 
