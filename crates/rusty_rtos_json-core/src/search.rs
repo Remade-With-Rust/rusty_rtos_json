@@ -34,7 +34,7 @@
 
 use crate::validate::{
     Validity, at, skip_any_scalar, skip_collection, skip_digits_value, skip_space,
-    skip_space_and_comma, skip_string,
+    skip_space_and_comma, skip_string, token,
 };
 
 /// `JSON_QUERY_KEY_SEPARATOR`, the character between the parts of a query.
@@ -181,6 +181,20 @@ fn next_value(buf: &[u8], start: &mut usize) -> Option<(usize, usize)> {
     Some((value_start, i.wrapping_sub(value_start)))
 }
 
+/// The second half of `nextKeyValuePair`: the colon at or after `start`, and
+/// the value behind it.
+#[inline(always)]
+fn pair_value(buf: &[u8], start: &mut usize) -> Option<(usize, usize)> {
+    // The colon is nearly always the next byte, so it is asked for before the
+    // space that may stand in front of it.
+    if at(buf, *start) != Some(b':') && token(buf, start) != Some(b':') {
+        return None;
+    }
+    *start = start.wrapping_add(1);
+    skip_space(buf, start);
+    next_value(buf, start)
+}
+
 /// `nextKeyValuePair`: a `"key" : value` pair, and where it ends.
 ///
 /// Returns `(key, key_length, value, value_length)`, with the key index
@@ -207,21 +221,7 @@ fn next_key_value_pair(buf: &[u8], start: &mut usize) -> Option<(usize, usize, u
     let key = key_start.wrapping_add(1);
     let key_length = i.wrapping_sub(key_start).wrapping_sub(2);
 
-    // `skip_space` stops on a colon, so when the colon is already here the
-    // scan it replaces was going to be a no-op. One comparison finds that
-    // out; only a key with space after it pays for the scan as well.
-    if at(buf, i) != Some(b':') {
-        skip_space(buf, &mut i);
-
-        if at(buf, i) != Some(b':') {
-            return None;
-        }
-    }
-
-    i = i.wrapping_add(1);
-    skip_space(buf, &mut i);
-
-    let (value, value_length) = next_value(buf, &mut i)?;
+    let (value, value_length) = pair_value(buf, &mut i)?;
 
     *start = i;
     Some((key, key_length, value, value_length))
@@ -232,10 +232,13 @@ fn next_key_value_pair(buf: &[u8], start: &mut usize) -> Option<(usize, usize, u
 ///
 /// [`object_search`] matches a key by its RAW bytes -- it never unescapes one --
 /// and those bytes stand between a pair of quotes. So a matching key means the
-/// bytes `"key"`, quotes included, are in the buffer. Where they are not,
-/// no key matches and the walk can only answer `NotFound::Missing`. That is a
-/// PROOF and not a prediction, so it cannot change an answer, only reach the
-/// same one sooner.
+/// bytes `"key"`, quotes included, are in the buffer. Two things follow, and
+/// both are PROOFS rather than predictions, so neither can change an answer:
+///
+/// * where they do not appear, no key matches and the walk can only answer
+///   `NotFound::Missing`;
+/// * a key in front of the first place they appear is not the one, whatever its
+///   length, so the walk compares an index instead of the bytes.
 ///
 /// # It reads one byte in every few
 ///
@@ -297,40 +300,49 @@ fn next_key(hay: &[u8], from: usize, key: &[u8]) -> Option<usize> {
 /// The first match wins, so a document with duplicate keys answers with the
 /// earlier one. That is the C's behaviour and it is worth knowing, because
 /// ECMA-404 does not say which should win.
+///
+/// A key is settled before its value is read. The first one is compared, and
+/// from then on [`next_key`] says where the match can be, so an object that
+/// does not hold the key is left without walking its values.
 fn object_search(buf: &[u8], query: &[u8]) -> Option<(usize, usize)> {
     let mut i = 0usize;
-
-    // `skip_space` stops on a bracket, so when the bracket is already
-    // here the scan it replaces was a no-op. See `next_key_value_pair`.
-    if at(buf, i) != Some(b'{') {
-        skip_space(buf, &mut i);
-
-        if at(buf, i) != Some(b'{') {
-            return None;
-        }
+    if token(buf, &mut i) != Some(b'{') {
+        return None;
     }
-
     i = i.wrapping_add(1);
     skip_space(buf, &mut i);
 
-    while i < buf.len() {
-        let Some((key, key_length, value, value_length)) = next_key_value_pair(buf, &mut i) else {
-            break;
-        };
-
-        // Saturating, unlike the cursors: this closes a range, and it is
-        // what proves `key..key + key_length` well ordered.
-        if query.len() == key_length && buf.get(key..key.saturating_add(key_length)) == Some(query)
-        {
+    // No key before this one can match. Nothing is known at the start, and a
+    // key never starts at zero, because its quote does not.
+    let mut next = 0usize;
+    loop {
+        let key = i.wrapping_add(1);
+        if !skip_string(buf, &mut i) {
+            return None;
+        }
+        let end = i.wrapping_sub(1);
+        if key > next {
+            // Compared in line: most keys differ in the first byte, and a call
+            // to `memcmp` costs more than that.
+            let same = buf
+                .get(key..end)
+                .is_some_and(|k| k.len() == query.len() && k.iter().eq(query));
+            next = if same {
+                key
+            } else {
+                next_key(buf, end, query)?
+            };
+        }
+        let (value, value_length) = pair_value(buf, &mut i)?;
+        // The length is still asked: a query with a quote or a backslash in it
+        // can stand in quotes where the string has a different end.
+        if key == next && end.wrapping_sub(key) == query.len() {
             return Some((value, value_length));
         }
-
         if !skip_space_and_comma(buf, &mut i) {
-            break;
+            return None;
         }
     }
-
-    None
 }
 
 /// `arraySearch`: the value at an index, by counting values in order.
@@ -450,21 +462,7 @@ fn multi_search(buf: &[u8], query: &[u8]) -> Result<(usize, usize), NotFound> {
                 return Err(NotFound::BadQuery);
             };
 
-            // THE SKIP GATE, and its position is load-bearing in two ways.
-            //
-            // It is after both `BadQuery` checks above, because a malformed
-            // query must answer `BadQuery` and not `Missing`; moving it one
-            // line earlier changes the answer for `""` and `a..b`.
-            //
-            // And it is inside the loop rather than once at the top, so it
-            // applies at every depth: each part searches the sub-buffer the
-            // last one found, which is a sub-slice of the whole, so absence
-            // there is proof for that part too.
-            if next_key(sub, 0, key).is_some() {
-                object_search(sub, key)
-            } else {
-                None
-            }
+            object_search(sub, key)
         };
 
         let Some((value, value_length)) = found else {
