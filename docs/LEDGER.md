@@ -5,11 +5,71 @@ without a method is not a number. Counters before clocks; an external oracle
 before a self-metric; the method line names the machine, the pinning, the arm
 order and the null-arm floor for anything timed.
 
+## Short runs of space and small objects on rv32 (2026-12-25)
+
+A correction to the entry below. Its twenty rows had one shape of whitespace,
+wide indentation, and one document to miss in, a large one. Nine rows were added
+(`bench/rv32-ir`), and on six of them the nineteen wins had made things worse:
+three by `9bdeb26`, three by `fd72113` and `c524265`. Five of the six are taken
+back as far as they go below, four of them to under the base; `q_empty` is not.
+
+Method as below: `bench/rv32-ir/run.sh`, rv32imac, `-O2`, no LTO, rustc 1.98,
+QEMU `-icount`, retired instructions from `minstret`, 50 passes a row. The base
+is `b7e4060` with the new bench file; "was" is `8982372`. All anchors unmoved,
+and the twenty older rows count the same with the nine beside them.
+
+| row | what | base | was | now | now against base |
+|---|---|---:|---:|---:|---:|
+| v_spaced | one space around every token | 49,606 | 69,806 | 46,606 | -6.0 % |
+| v_tabs | tabs, CRLF | 43,956 | 56,256 | 43,756 | -0.5 % |
+| v_python | the spacing of Python's `json.dumps` | 50,356 | 52,456 | 38,356 | -23.8 % |
+| q_empty | any key in `{}` | 6,064 | 6,764 | 6,764 | **+11.5 %** |
+| q_tinymiss | `b` in `{"a":1}` | 8,414 | 12,514 | 9,914 | **+17.8 %** |
+| q_tinyhit | `a` in `{"a":1}` | 24,114 | 15,414 | 15,364 | -36.3 % |
+| q_quotes | three absent keys, eight empty strings | 62,614 | 94,864 | 54,564 | -12.9 % |
+| q_values | an absent key that is six values | 116,214 | 108,164 | 81,864 | -29.6 % |
+| q_python | three hits in the `json.dumps` document | 267,764 | 198,914 | 167,514 | -37.4 % |
+
+Two rows are over the base and stay there: 14 instructions a search in `{}`, and
+30 in an object of one pair that is not the one asked for.
+
+| commit | what | row | before → after | | all 29 rows | worst rise |
+|---|---|---|---:|---:|---:|---|
+| `e47a315` | one space needs no call, and a run goes four to a bound | v_spaced | 69,806 → 46,606 | -33.2 % | -123,250 | none |
+| `c53d99b` | no key fits behind the last pair | q_tinymiss | 12,514 → 9,914 | -20.8 % | -34,250 | q_python +400 (+0.2 %) |
+| `cb34d9b` | a short key or a small object is searched without the table | q_quotes | 89,264 → 54,564 | -38.9 % | -61,900 | q_misses +4,150 (+0.9 %) |
+
+Of the older twenty, against `8982372`: v_pretty -8.6 %, v_rejects -0.5 %, q_hits
+-0.5 %, q_bad -3.2 %, q_records -0.5 %, q_pretty -3.4 %, i_objects -1.8 %, i_arrays
+-0.7 %, q_deep -0.0 %; up, q_misses +4,600 (+1.0 %) and q_longkey +600 (+0.2 %); the
+other nine do not move. The twenty are now 9,201,698, -33.2 % on the base. The
+linked crate is 2,966 instructions of code, where the base is 2,927.
+
+What did not work, sums over the 29 rows against the parent then:
+
+| tried | result |
+|---|---:|
+| the new run alone, no space in line (kept, both: -123,250): v_spaced +24.0 % on the base | -38,200 |
+| the space in line in front of a comma too: v_spaced -20.6 %, v_deep +2.6 %, v_tabs over the base | -24,200 |
+| a single tab in line behind the colon too: v_tabs 40,906, v_shadow +2.5 % | -7,700 |
+| the whole loop in line at every token, as the base had it | +467,800 |
+| the run hands its byte back beside the index | over +1,000,000 |
+| the empty object known by its length: q_empty 5,914, one to three on every other search | +2,800 |
+| the first key's quote from the token that found it / and later ones from the comma | +49,750 / +14,500 |
+| small objects asked for the proof before the walk, as the base did, three places | -14,650 to +25,950, where without it -65,300 |
+| the search without a table under 48 / 96 bytes (kept, 64: -61,900) | -50,050 / -63,750 |
+
+Checked once and not kept: 1,500,000 generated documents, half of them damaged,
+with every mix of space, each with its status, ten searches and every `iterate`
+step against `8982372`. No difference.
+
 ## Instruction count on rv32 (2026-12-25) — nine veins, nineteen wins
 
-**-32.7 % over the twenty rows** (13,765,098 → 9,270,648), every row down, every
-anchor unmoved, and the crate as linked into the bench is 2,816 instructions of
-code where it was 2,927.
+**-32.7 % over the twenty rows** (13,765,098 → 9,270,648), every anchor unmoved,
+and the crate as linked into the bench is 2,816 instructions of code where it was
+2,927. Each of those twenty rows is down, but that is a fact about the twenty and
+not about JSON: a review found common documents they do not hold on which these
+commits had made `validate` and a miss dearer. The entry above has them.
 
 Method: `bench/rv32-ir/run.sh`. rv32imac, `-O2`, no LTO, rustc 1.98, QEMU
 `-icount`, retired instructions from `minstret`, so a count and not a clock: it

@@ -264,7 +264,8 @@ for keys it knows are present would be better off without it, and now has the
 number to decide.
 
 Both tables describe the scan as it first landed. Since 2026-12-25 the first key
-is compared before anything is scanned for, the scan reads one byte in every few,
+is compared before anything is scanned for, the scan of anything but a short key or
+a small object reads one byte in every few,
 and the place it finds stands in for the later compares, so a hit pays less. The
 break-even has not been measured again; the counts since are in the ledger.
 
