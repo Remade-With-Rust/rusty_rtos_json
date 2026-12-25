@@ -60,7 +60,7 @@ pub enum Validity {
 /// | a generated `[bool; 256]`, one load | **+2.77%** | -0.32% |
 ///
 /// The mask's split sign is the short-circuit stating itself: better where
-/// whitespace is rare, worse where it is common. Contrast [`hex_class`],
+/// whitespace is rare, worse where it is common. Contrast [`byte_class`],
 /// where a table DID win -- three range checks with no dominant first arm
 /// have no short-circuit to lose.
 const fn is_space(c: u8) -> bool {
@@ -137,11 +137,12 @@ pub(crate) fn token(buf: &[u8], i: &mut usize) -> Option<u8> {
     }
 }
 
-/// [`token`] where one space is as likely as none, which is behind a colon: a
-/// writer that spaces its output puts one there, so it is not worth a call.
+/// [`token`] where one space is as likely as none: a writer that spaces its
+/// output puts one there, so it is not worth a call.
 ///
-/// Only the query walk asks for it. In the validator's collection walk it takes
-/// a tenth off an indented document and costs a compact one a percent.
+/// The validator asks for it everywhere but in front of a comma, where the
+/// writers that space their output put nothing either. There it takes 15% off a
+/// document that has one, and costs a compact one 1% to 3%.
 #[inline(always)]
 pub(crate) fn token_or_spaced(buf: &[u8], i: &mut usize) -> Option<u8> {
     // The token itself is asked for first, so a compact document pays nothing.
@@ -149,17 +150,14 @@ pub(crate) fn token_or_spaced(buf: &[u8], i: &mut usize) -> Option<u8> {
     if c > b' ' {
         return Some(c);
     }
-    let next = i.wrapping_add(1);
-    match at(buf, next) {
-        Some(after) if after > b' ' && c == b' ' => {
-            *i = next;
-            Some(after)
-        }
-        _ => {
-            *i = space_run(buf, *i);
-            at(buf, *i)
+    if c == b' ' {
+        *i = i.wrapping_add(1);
+        if let Some(after) = at(buf, *i).filter(|after| *after > b' ') {
+            return Some(after);
         }
     }
+    *i = space_run(buf, *i);
+    at(buf, *i)
 }
 
 /// `skipSpace`.
@@ -170,23 +168,32 @@ pub(crate) fn skip_space(buf: &[u8], start: &mut usize) {
 
 /// The end of the run of whitespace at `from`.
 ///
-/// Whitespace in bulk is indentation, which is spaces, so they go two at a
-/// time and one bound covers both.
+/// Four bytes to a bound, and one load to class each: a line break and its
+/// indentation is three or four bytes with tabs and five to thirteen with
+/// spaces, and the four comparisons of [`is_space`] are slowest for a carriage
+/// return, which is in every one of them where lines end in CRLF.
 #[inline(never)]
 fn space_run(buf: &[u8], from: usize) -> usize {
-    let Some(mut rest) = buf.get(from..) else {
-        return from;
-    };
-    while let [c, tail @ ..] = rest {
-        if *c != b' ' && (*c > b' ' || !is_space(*c)) {
-            break;
+    let mut i = from;
+    while let Some([a, b, c, d]) = buf.get(i..).and_then(<[u8]>::first_chunk::<4>) {
+        if byte_class(*a) & SPACE == 0 {
+            return i;
         }
-        rest = tail;
-        while let [b' ', b' ', tail @ ..] = rest {
-            rest = tail;
+        if byte_class(*b) & SPACE == 0 {
+            return i.wrapping_add(1);
         }
+        if byte_class(*c) & SPACE == 0 {
+            return i.wrapping_add(2);
+        }
+        if byte_class(*d) & SPACE == 0 {
+            return i.wrapping_add(3);
+        }
+        i = i.wrapping_add(4);
     }
-    buf.len().wrapping_sub(rest.len())
+    while at(buf, i).is_some_and(is_space) {
+        i = i.wrapping_add(1);
+    }
+    i
 }
 
 /// `10xxxxxx`: a continuation byte. As a signed byte, the lowest quarter.
@@ -273,7 +280,8 @@ const fn hex_value(c: u8) -> u8 {
 }
 
 /// Every byte's hex value, or [`NOT_A_HEX_CHAR`], with [`ESCAPE_LETTER`] on
-/// the eight bytes that follow a backslash.
+/// the eight bytes that follow a backslash and [`SPACE`] on the four that are
+/// whitespace.
 ///
 /// **Generated from [`hex_value`]**, so the table and the rule it encodes
 /// cannot drift apart -- a hand-typed table is the classic way to ship a
@@ -294,6 +302,9 @@ const fn build_hex() -> [u8; 256] {
             ) {
                 table[c] |= ESCAPE_LETTER;
             }
+            if is_space(c as u8) {
+                table[c] |= SPACE;
+            }
         }
         c = c.saturating_add(1);
     }
@@ -306,16 +317,20 @@ static HEX: [u8; 256] = build_hex();
 /// Set in [`HEX`] for the eight bytes that make a two-byte escape after a
 /// backslash. A hex value uses the low five bits, so this rides in the same
 /// table, which does not grow.
-const ESCAPE_LETTER: u8 = 0x80;
+const ESCAPE_LETTER: u8 = 0x40;
 
-/// `hexToInt`, as one load: the hex value in the low five bits, and
-/// [`ESCAPE_LETTER`].
+/// Set in [`HEX`] for the four bytes [`is_space`] names. It is the sign bit, so
+/// asking for it is the branch and nothing in front of it.
+const SPACE: u8 = 0x80;
+
+/// `hexToInt`, as one load: the hex value in the low five bits,
+/// [`ESCAPE_LETTER`], and [`SPACE`].
 ///
 /// The three range arms this replaces cost a comparison pair each, and a
 /// `\uXXXX` pays them four times -- eight across a surrogate pair. That went
 /// unseen while the only instrument was one whose documents carry no escape.
 #[inline]
-fn hex_class(c: u8) -> u8 {
+fn byte_class(c: u8) -> u8 {
     // `u8 as usize` is below 256 and the table is 256 long, so the fallback is
     // unreachable. Answering "not a hex char" rather than panicking is what
     // keeps this crate's no-panic property a property.
@@ -341,8 +356,8 @@ fn hex_digits(buf: &[u8], escape: usize) -> Option<u8> {
     let [_, _, a, b, c, d, _] = buf.get(escape..)?.first_chunk::<7>()?;
     // `b` and `f` carry `ESCAPE_LETTER` too. It is not the bit tested here, and
     // the shift drops it from the first digit and the mask from the second.
-    let (a, b) = (hex_class(*a), hex_class(*b));
-    if (a | b | hex_class(*c) | hex_class(*d)) & NOT_A_HEX_CHAR != 0 {
+    let (a, b) = (byte_class(*a), byte_class(*b));
+    if (a | b | byte_class(*c) | byte_class(*d)) & NOT_A_HEX_CHAR != 0 {
         return None;
     }
     Some((a << 4) | (b & 0xF))
@@ -382,7 +397,7 @@ fn skip_hex_escape(buf: &[u8], from: usize) -> usize {
 fn skip_escape(buf: &[u8], from: usize) -> usize {
     match at(buf, from.wrapping_add(1)) {
         Some(b'u') => skip_hex_escape(buf, from),
-        Some(c) if hex_class(c) & ESCAPE_LETTER != 0 => from.wrapping_add(2),
+        Some(c) if byte_class(c) & ESCAPE_LETTER != 0 => from.wrapping_add(2),
         _ => from,
     }
 }
@@ -662,7 +677,7 @@ fn after_comma(buf: &[u8], start: &mut usize) -> Option<u8> {
         return None;
     }
     let mut i = start.wrapping_add(1);
-    let next = token(buf, &mut i).filter(|c| !is_close_bracket(*c))?;
+    let next = token_or_spaced(buf, &mut i).filter(|c| !is_close_bracket(*c))?;
     *start = i;
     Some(next)
 }
@@ -718,11 +733,11 @@ fn skip_object_scalars(buf: &[u8], first: u8, start: &mut usize) -> bool {
         }
         // The colon is nearly always the next byte, so it is asked for before
         // the space that may stand in front of it.
-        if at(buf, i) != Some(b':') && token(buf, &mut i).is_some_and(|c| c != b':') {
+        if at(buf, i) != Some(b':') && token_or_spaced(buf, &mut i).is_some_and(|c| c != b':') {
             return false;
         }
         i = i.wrapping_add(1);
-        let value = token(buf, &mut i);
+        let value = token_or_spaced(buf, &mut i);
 
         // A nested collection: hand back to `skipCollection`.
         if value.is_some_and(is_open_bracket) {
@@ -755,7 +770,7 @@ fn skip_object_scalars(buf: &[u8], first: u8, start: &mut usize) -> bool {
 /// both. Neither is here.
 #[inline(always)]
 fn skip_scalars(buf: &[u8], start: &mut usize, close: u8) -> bool {
-    let Some(c) = token(buf, start) else {
+    let Some(c) = token_or_spaced(buf, start) else {
         return true;
     };
     if c == close {
@@ -900,10 +915,48 @@ mod tests {
     fn the_hex_table_is_the_rule_for_every_one_of_the_256_bytes() {
         for c in 0..=u8::MAX {
             assert_eq!(
-                hex_class(c) & 0x1F,
+                byte_class(c) & 0x1F,
                 hex_value(c),
                 "the table and the rule disagree about {c:#04x}"
             );
+        }
+    }
+
+    /// The table's whitespace is the four comparisons, for every byte.
+    #[test]
+    fn the_table_and_the_comparisons_agree_on_whitespace() {
+        let space = (0..=u8::MAX).filter(|c| byte_class(*c) & SPACE != 0);
+        assert!(space.eq(*b"\t\n\r "));
+        assert!((0..=u8::MAX).all(|c| is_space(c) == (byte_class(c) & SPACE != 0)));
+    }
+
+    /// [`space_run`] against the plain reading of `skipSpace`, from every place
+    /// in every string of up to six bytes over whitespace, a control character
+    /// that is not, a NUL, and a token.
+    #[test]
+    fn a_run_of_space_ends_where_a_plain_scan_ends() {
+        const ALPHABET: [u8; 7] = *b" \t\n\r\x0b\0,";
+        for len in 0..=6u32 {
+            for n in 0..7usize.pow(len) {
+                let mut buf = [0u8; 6];
+                let mut rest = n;
+                for b in buf.iter_mut().take(len as usize) {
+                    *b = ALPHABET[rest % 7];
+                    rest /= 7;
+                }
+                let buf = &buf[..len as usize];
+                for from in 0..=buf.len() {
+                    let end = (from..buf.len())
+                        .find(|&i| !is_space(buf[i]))
+                        .unwrap_or(buf.len());
+                    assert_eq!(space_run(buf, from), end, "{buf:?} from {from}");
+                    for skip in [token, token_or_spaced] {
+                        let mut i = from;
+                        assert_eq!(skip(buf, &mut i), buf.get(end).copied(), "{buf:?}");
+                        assert_eq!(i, end, "{buf:?} from {from}");
+                    }
+                }
+            }
         }
     }
 
@@ -913,7 +966,7 @@ mod tests {
     /// thing to get wrong by one.
     #[test]
     fn exactly_twenty_two_bytes_are_hex_digits() {
-        let hex = (0..=u8::MAX).filter(|c| hex_class(*c) & 0x1F != NOT_A_HEX_CHAR);
+        let hex = (0..=u8::MAX).filter(|c| byte_class(*c) & 0x1F != NOT_A_HEX_CHAR);
         assert_eq!(hex.count(), 22, "10 digits plus a-f plus A-F");
     }
 
