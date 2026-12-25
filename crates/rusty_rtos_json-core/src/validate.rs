@@ -321,10 +321,8 @@ fn skip_one_hex_escape(buf: &[u8], start: &mut usize, max: usize, out: &mut u16)
         let n2 = hex_to_int(at(buf, i.wrapping_add(2)).unwrap_or(0));
         let n3 = hex_to_int(at(buf, i.wrapping_add(3)).unwrap_or(0));
         if (n0 | n1 | n2 | n3) & NOT_A_HEX_CHAR == 0 {
-            value = (u16::from(n0) << 12)
-                | (u16::from(n1) << 8)
-                | (u16::from(n2) << 4)
-                | u16::from(n3);
+            value =
+                (u16::from(n0) << 12) | (u16::from(n1) << 8) | (u16::from(n2) << 4) | u16::from(n3);
             i = end;
         }
     }
