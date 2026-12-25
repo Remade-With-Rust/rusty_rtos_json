@@ -116,7 +116,7 @@ const fn is_matching_bracket(open: u8, close: u8) -> bool {
 /// -- leaves all eleven tests passing, including 20,000 fuzz documents, every
 /// truncation of six valid documents, every single-byte corruption of a
 /// seventh, and all 318 corpus files. So no caller reads out of bounds today:
-/// every scanner establishes `i < max` first.
+/// every scanner establishes `i < len` first.
 ///
 /// The `Option` stays anyway, because that property holds only while every
 /// caller is right, and a scanner edited later would lose it silently. The two
@@ -130,9 +130,9 @@ pub(crate) fn at(buf: &[u8], i: usize) -> Option<u8> {
 // ---- the scanners --------------------------------------------------------
 
 /// `skipSpace`.
-pub(crate) fn skip_space(buf: &[u8], start: &mut usize, max: usize) {
+pub(crate) fn skip_space(buf: &[u8], start: &mut usize) {
     let mut i = *start;
-    while i < max {
+    while i < buf.len() {
         match at(buf, i) {
             Some(c) if is_space(c) => i = i.saturating_add(1),
             _ => break,
@@ -174,7 +174,7 @@ const fn shortest_utf8(length: usize, value: u32) -> bool {
 /// by every string, including the ones that are entirely ASCII. See the note
 /// on [`skip_escape`], which has to leave with it.
 #[inline(never)]
-fn skip_utf8_multibyte(buf: &[u8], from: usize, max: usize) -> usize {
+fn skip_utf8_multibyte(buf: &[u8], from: usize) -> usize {
     let mut i = from;
     let Some(first) = at(buf, i) else {
         return from;
@@ -193,7 +193,7 @@ fn skip_utf8_multibyte(buf: &[u8], from: usize, max: usize) -> usize {
     let mut j = bit_count.saturating_sub(1);
     while j > 0 {
         i = i.saturating_add(1);
-        if i >= max {
+        if i >= buf.len() {
             break;
         }
         let Some(c) = at(buf, i) else { break };
@@ -273,17 +273,17 @@ fn hex_to_int(c: u8) -> u8 {
 }
 
 /// `skipOneHexEscape`: `\uXXXX`.
-fn skip_one_hex_escape(buf: &[u8], start: &mut usize, max: usize, out: &mut u16) -> bool {
+fn skip_one_hex_escape(buf: &[u8], start: &mut usize, out: &mut u16) -> bool {
     let mut i = *start;
     // `HEX_ESCAPE_LENGTH` is 6: the backslash, the `u`, and four digits.
     let end = i.saturating_add(6);
     let mut value = 0u16;
 
-    // `end < max` and NOT `<=`, which is the C's. It means the escape must be
+    // `end < len` and NOT `<=`, which is the C's. It means the escape must be
     // followed by at least one more byte -- and it always is, because a string
     // still needs its closing quote.
     if end > i
-        && end < max
+        && end < buf.len()
         && at(buf, i) == Some(b'\\')
         && at(buf, i.saturating_add(1)) == Some(b'u')
     {
@@ -297,7 +297,7 @@ fn skip_one_hex_escape(buf: &[u8], start: &mut usize, max: usize, out: &mut u16)
         //
         // A byte past the end reads as `0`, which is NUL, which is not a hex
         // digit -- so an out-of-range escape fails through the same test
-        // rather than needing its own. `end < max` above means it cannot
+        // rather than needing its own. `end < len` above means it cannot
         // happen anyway.
         i = i.saturating_add(2);
         let n0 = hex_to_int(at(buf, i).unwrap_or(0));
@@ -332,14 +332,14 @@ const fn is_low_surrogate(x: u16) -> bool {
 /// A high surrogate must be followed by a low one, and a lone low surrogate is
 /// refused outright. That is stricter than "any four hex digits" and it is
 /// where several `i_` files in JSONTestSuite land.
-fn skip_hex_escape(buf: &[u8], start: &mut usize, max: usize) -> bool {
+fn skip_hex_escape(buf: &[u8], start: &mut usize) -> bool {
     let mut i = *start;
     let mut value = 0u16;
     let mut ret = false;
 
-    if skip_one_hex_escape(buf, &mut i, max, &mut value) {
+    if skip_one_hex_escape(buf, &mut i, &mut value) {
         if is_high_surrogate(value) {
-            if skip_one_hex_escape(buf, &mut i, max, &mut value) && is_low_surrogate(value) {
+            if skip_one_hex_escape(buf, &mut i, &mut value) && is_low_surrogate(value) {
                 ret = true;
             }
         } else if is_low_surrogate(value) {
@@ -368,15 +368,16 @@ fn skip_hex_escape(buf: &[u8], start: &mut usize, max: usize) -> bool {
 /// `json-ir`. Keeping the two-byte escapes here and outlining only the rest
 /// is worse than both, for the same reason: the match stays.
 #[inline(never)]
-fn skip_escape(buf: &[u8], from: usize, max: usize) -> usize {
+fn skip_escape(buf: &[u8], from: usize) -> usize {
     let mut i = from;
 
-    // `i < max - 1`: an escape needs at least one byte after the backslash.
-    if i < max.saturating_sub(1) && at(buf, i) == Some(b'\\') {
+    // An escape needs at least one byte after the backslash: without one the
+    // read below answers `None`.
+    if at(buf, i) == Some(b'\\') {
         match at(buf, i.saturating_add(1)) {
             // On a refusal this leaves `i` where it was.
             Some(b'u') => {
-                skip_hex_escape(buf, &mut i, max);
+                skip_hex_escape(buf, &mut i);
             }
             Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
                 i = i.saturating_add(2);
@@ -389,19 +390,13 @@ fn skip_escape(buf: &[u8], from: usize, max: usize) -> usize {
 }
 
 /// `skipString`.
-pub(crate) fn skip_string(buf: &[u8], start: &mut usize, max: usize) -> bool {
+pub(crate) fn skip_string(buf: &[u8], start: &mut usize) -> bool {
     let mut i = *start;
     let mut ret = false;
-    // `max` is a promise about the document; the buffer is the promise about
-    // memory. Clamping one to the other says so once, and every read below is
-    // then provably inside the slice -- where before each one carried its own
-    // bounds check. Past the buffer the old loop stopped on a `None` read;
-    // this one stops on the bound, at the same index.
-    let max = max.min(buf.len());
 
-    if i < max && at(buf, i) == Some(b'"') {
+    if at(buf, i) == Some(b'"') {
         i = i.saturating_add(1);
-        while i < max {
+        while i < buf.len() {
             match at(buf, i) {
                 Some(b'"') => {
                     ret = true;
@@ -409,7 +404,7 @@ pub(crate) fn skip_string(buf: &[u8], start: &mut usize, max: usize) -> bool {
                     break;
                 }
                 Some(b'\\') => {
-                    let next = skip_escape(buf, i, max);
+                    let next = skip_escape(buf, i);
                     if next == i {
                         break;
                     }
@@ -420,7 +415,7 @@ pub(crate) fn skip_string(buf: &[u8], start: &mut usize, max: usize) -> bool {
                 // `skipUTF8`: an ASCII byte is its own encoding.
                 Some(c) if is_ascii(c) => i = i.saturating_add(1),
                 Some(_) => {
-                    let next = skip_utf8_multibyte(buf, i, max);
+                    let next = skip_utf8_multibyte(buf, i);
                     if next == i {
                         break;
                     }
@@ -438,11 +433,8 @@ pub(crate) fn skip_string(buf: &[u8], start: &mut usize, max: usize) -> bool {
 }
 
 /// `skipLiteral`.
-fn skip_literal(buf: &[u8], start: &mut usize, max: usize, literal: &[u8]) -> bool {
+fn skip_literal(buf: &[u8], start: &mut usize, literal: &[u8]) -> bool {
     let from = *start;
-    if from >= max || literal.len() > max.saturating_sub(from) {
-        return false;
-    }
     let end = from.saturating_add(literal.len());
     let Some(slice) = buf.get(from..end) else {
         return false;
@@ -471,12 +463,12 @@ const MAX_FACTOR: i32 = MAX_INDEX_VALUE / 10;
 ///
 /// Returns `None` when there were no digits at all (the C's `false`), and
 /// otherwise the accumulated value, which may be -1.
-pub(crate) fn skip_digits_value(buf: &[u8], start: &mut usize, max: usize) -> Option<i32> {
+pub(crate) fn skip_digits_value(buf: &[u8], start: &mut usize) -> Option<i32> {
     let from = *start;
     let mut i = from;
     let mut value: i32 = 0;
 
-    while i < max {
+    while i < buf.len() {
         let Some(c) = at(buf, i) else { break };
         if !is_digit(c) {
             break;
@@ -503,17 +495,17 @@ pub(crate) fn skip_digits_value(buf: &[u8], start: &mut usize, max: usize) -> Op
 
 /// `skipDigits` with `outValue == NULL`. The C skips only the accumulation,
 /// never the scan, so this is the same walk with the answer thrown away.
-fn skip_digits(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    skip_digits_value(buf, start, max).is_some()
+fn skip_digits(buf: &[u8], start: &mut usize) -> bool {
+    skip_digits_value(buf, start).is_some()
 }
 
 /// `skipDecimals`. Note it advances `start` only when digits FOLLOW the dot,
 /// so `1.` leaves the cursor on the dot and the document fails later.
-fn skip_decimals(buf: &[u8], start: &mut usize, max: usize) {
+fn skip_decimals(buf: &[u8], start: &mut usize) {
     let mut i = *start;
-    if i < max && at(buf, i) == Some(b'.') {
+    if at(buf, i) == Some(b'.') {
         i = i.saturating_add(1);
-        if skip_digits(buf, &mut i, max) {
+        if skip_digits(buf, &mut i) {
             *start = i;
         }
     }
@@ -521,14 +513,14 @@ fn skip_decimals(buf: &[u8], start: &mut usize, max: usize) {
 
 /// `skipExponent`. Same shape as [`skip_decimals`]: a bare `e` does not
 /// advance, so `1e` fails.
-fn skip_exponent(buf: &[u8], start: &mut usize, max: usize) {
+fn skip_exponent(buf: &[u8], start: &mut usize) {
     let mut i = *start;
-    if i < max && matches!(at(buf, i), Some(b'e' | b'E')) {
+    if matches!(at(buf, i), Some(b'e' | b'E')) {
         i = i.saturating_add(1);
-        if i < max && matches!(at(buf, i), Some(b'-' | b'+')) {
+        if matches!(at(buf, i), Some(b'-' | b'+')) {
             i = i.saturating_add(1);
         }
-        if skip_digits(buf, &mut i, max) {
+        if skip_digits(buf, &mut i) {
             *start = i;
         }
     }
@@ -542,32 +534,28 @@ fn skip_exponent(buf: &[u8], start: &mut usize, max: usize) {
 /// digit walk all fold into it, so the frame it was paying for is the whole
 /// number scanner's.
 #[inline(always)]
-fn skip_number(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    // Clamped once: past the buffer every read answers `None`, which fails
-    // the comparison it feeds anyway -- and `skipDecimals` and `skipExponent`
-    // fold into here, so one clamp covers all five of them.
-    let max = max.min(buf.len());
+fn skip_number(buf: &[u8], start: &mut usize) -> bool {
     let mut i = *start;
     let mut ret = false;
 
-    if i < max && at(buf, i) == Some(b'-') {
+    if at(buf, i) == Some(b'-') {
         i = i.saturating_add(1);
     }
 
-    if i < max {
+    if i < buf.len() {
         // JSON disallows superfluous leading zeroes, so a leading zero is a
         // whole integer part on its own.
         if at(buf, i) == Some(b'0') {
             ret = true;
             i = i.saturating_add(1);
         } else {
-            ret = skip_digits(buf, &mut i, max);
+            ret = skip_digits(buf, &mut i);
         }
     }
 
     if ret {
-        skip_decimals(buf, &mut i, max);
-        skip_exponent(buf, &mut i, max);
+        skip_decimals(buf, &mut i);
+        skip_exponent(buf, &mut i);
         *start = i;
     }
     ret
@@ -575,8 +563,8 @@ fn skip_number(buf: &[u8], start: &mut usize, max: usize) -> bool {
 
 /// `skipAnyScalar`, out of line. The callers that want it in line call
 /// [`any_scalar`] instead.
-pub(crate) fn skip_any_scalar(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    any_scalar(buf, start, max)
+pub(crate) fn skip_any_scalar(buf: &[u8], start: &mut usize) -> bool {
+    any_scalar(buf, start)
 }
 
 /// The body of [`skip_any_scalar`], for the call sites that want it in line.
@@ -595,7 +583,7 @@ pub(crate) fn skip_any_scalar(buf: &[u8], start: &mut usize, max: usize) -> bool
 /// keeps the call, and that is where the 3,972,988 was. Both instruments
 /// then win: search-ir -669,013 and json-ir -1,117,915.
 #[inline(always)]
-fn any_scalar(buf: &[u8], start: &mut usize, max: usize) -> bool {
+fn any_scalar(buf: &[u8], start: &mut usize) -> bool {
     // One dispatch on the first byte instead of up to three failed parses.
     // JSON is unambiguous at the first character, so at most one of these can
     // succeed: `skip_string` needs `"`, each literal needs its own initial,
@@ -613,16 +601,13 @@ fn any_scalar(buf: &[u8], start: &mut usize, max: usize) -> bool {
     // on success, so a parse that cannot match leaves nothing behind, and not
     // running it is invisible to everything downstream.
     //
-    // And no `*start >= max` guard: all three refuse that themselves --
-    // `skip_string` tests `i < max`, `skip_literal` opens with `from >= max`,
-    // `skip_number` guards both branches -- so a guard here is a second test
-    // of something already tested.
+    // And no guard on the bound: past the end the read answers `None`.
     match at(buf, *start) {
-        Some(b'"') => skip_string(buf, start, max),
-        Some(b't') => skip_literal(buf, start, max, b"true"),
-        Some(b'f') => skip_literal(buf, start, max, b"false"),
-        Some(b'n') => skip_literal(buf, start, max, b"null"),
-        Some(b'-' | b'0'..=b'9') => skip_number(buf, start, max),
+        Some(b'"') => skip_string(buf, start),
+        Some(b't') => skip_literal(buf, start, b"true"),
+        Some(b'f') => skip_literal(buf, start, b"false"),
+        Some(b'n') => skip_literal(buf, start, b"null"),
+        Some(b'-' | b'0'..=b'9') => skip_number(buf, start),
         _ => false,
     }
 }
@@ -631,13 +616,13 @@ fn any_scalar(buf: &[u8], start: &mut usize, max: usize) -> bool {
 ///
 /// A comma before a closing bracket answers false, which is what makes a
 /// trailing comma illegal.
-pub(crate) fn skip_space_and_comma(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    skip_space(buf, start, max);
+pub(crate) fn skip_space_and_comma(buf: &[u8], start: &mut usize) -> bool {
+    skip_space(buf, start);
     let mut i = *start;
-    if i < max && at(buf, i) == Some(b',') {
+    if at(buf, i) == Some(b',') {
         i = i.saturating_add(1);
-        skip_space(buf, &mut i, max);
-        if i < max && !at(buf, i).is_some_and(is_close_bracket) {
+        skip_space(buf, &mut i);
+        if at(buf, i).is_some_and(|c| !is_close_bracket(c)) {
             *start = i;
             return true;
         }
@@ -653,14 +638,11 @@ pub(crate) fn skip_space_and_comma(buf: &[u8], start: &mut usize, max: usize) ->
 /// that behind a call and a frame. Worth -994,800 on search-ir on its own
 /// and -2,432,600 on json-ir.
 #[inline(always)]
-fn skip_array_scalars(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    // Clamped once: past the buffer every read answers `None`, which
-    // is what the loop below breaks on anyway.
-    let max = max.min(buf.len());
+fn skip_array_scalars(buf: &[u8], start: &mut usize) -> bool {
     let mut i = *start;
     let mut ret = true;
 
-    while i < max {
+    while i < buf.len() {
         // An element that opens a collection is not a scalar, so the scalar
         // attempt could only answer false and leave `i` where it is -- which
         // is the same state this break leaves. `skipCollection`'s stack is
@@ -668,13 +650,13 @@ fn skip_array_scalars(buf: &[u8], start: &mut usize, max: usize) -> bool {
         if at(buf, i).is_some_and(is_open_bracket) {
             break;
         }
-        if !any_scalar(buf, &mut i, max) {
+        if !any_scalar(buf, &mut i) {
             break;
         }
-        if !skip_space_and_comma(buf, &mut i, max) {
+        if !skip_space_and_comma(buf, &mut i) {
             // After a scalar there must be either a comma with more content,
             // or the closing bracket.
-            if i >= max || at(buf, i) != Some(b']') {
+            if at(buf, i) != Some(b']') {
                 ret = false;
             }
             break;
@@ -690,37 +672,34 @@ fn skip_array_scalars(buf: &[u8], start: &mut usize, max: usize) -> bool {
 /// In line on purpose; see [`skip_array_scalars`]. Worth -2,550,612 on
 /// search-ir on its own and -598,770 on json-ir.
 #[inline(always)]
-fn skip_object_scalars(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    // Clamped once: past the buffer every read answers `None`, which
-    // is what the loop below breaks on anyway.
-    let max = max.min(buf.len());
+fn skip_object_scalars(buf: &[u8], start: &mut usize) -> bool {
     let mut i = *start;
     let mut ret = true;
 
-    while i < max {
-        if !skip_string(buf, &mut i, max) {
+    while i < buf.len() {
+        if !skip_string(buf, &mut i) {
             ret = false;
             break;
         }
-        skip_space(buf, &mut i, max);
-        if i < max && at(buf, i) != Some(b':') {
+        skip_space(buf, &mut i);
+        if at(buf, i).is_some_and(|c| c != b':') {
             ret = false;
             break;
         }
         i = i.saturating_add(1);
-        skip_space(buf, &mut i, max);
+        skip_space(buf, &mut i);
 
         // A nested collection: hand back to `skipCollection`.
-        if i < max && at(buf, i).is_some_and(is_open_bracket) {
+        if at(buf, i).is_some_and(is_open_bracket) {
             *start = i;
             break;
         }
-        if !any_scalar(buf, &mut i, max) {
+        if !any_scalar(buf, &mut i) {
             ret = false;
             break;
         }
 
-        let comma = skip_space_and_comma(buf, &mut i, max);
+        let comma = skip_space_and_comma(buf, &mut i);
         *start = i;
         if !comma {
             break;
@@ -742,34 +721,26 @@ fn skip_object_scalars(buf: &[u8], start: &mut usize, max: usize) -> bool {
 /// while taking 1,105,466 off json-ir, and on `skip_collection` it costs
 /// both. Neither is here.
 #[inline(always)]
-fn skip_scalars(buf: &[u8], start: &mut usize, max: usize, mode: u8) -> bool {
-    // Clamped once: the guard below already says `i < max`, and clamping is
-    // what makes that also say the read is inside the buffer. Past the buffer
-    // the old `else` answered true; the clamped guard answers true at the
-    // same index, by the line above it.
-    let max = max.min(buf.len());
-    skip_space(buf, start, max);
+fn skip_scalars(buf: &[u8], start: &mut usize, mode: u8) -> bool {
+    skip_space(buf, start);
     let i = *start;
-    if i >= max {
+    if i >= buf.len() {
         return true;
     }
     let Some(c) = at(buf, i) else { return true };
 
     if mode == b'[' {
         if c != b']' {
-            return skip_array_scalars(buf, start, max);
+            return skip_array_scalars(buf, start);
         }
     } else if c != b'}' {
-        return skip_object_scalars(buf, start, max);
+        return skip_object_scalars(buf, start);
     }
     true
 }
 
 /// `skipCollection`: the explicit stack that replaces recursion.
-pub(crate) fn skip_collection(buf: &[u8], start: &mut usize, max: usize) -> Validity {
-    // Clamped once: past the buffer every read answers `None`, which
-    // is what the loop below breaks on anyway.
-    let max = max.min(buf.len());
+pub(crate) fn skip_collection(buf: &[u8], start: &mut usize) -> Validity {
     let mut ret = Validity::Partial;
     let mut stack = [0u8; MAX_DEPTH];
     // `int16_t depth = -1`, as a count so there is no negative index: zero
@@ -778,7 +749,7 @@ pub(crate) fn skip_collection(buf: &[u8], start: &mut usize, max: usize) -> Vali
     let mut depth = 0usize;
     let mut i = *start;
 
-    while i < max {
+    while i < buf.len() {
         let Some(c) = at(buf, i) else { break };
         i = i.saturating_add(1);
 
@@ -793,7 +764,7 @@ pub(crate) fn skip_collection(buf: &[u8], start: &mut usize, max: usize) -> Vali
                     if let Some(slot) = stack.get_mut(next) {
                         *slot = c;
                     }
-                    if !skip_scalars(buf, &mut i, max, c) {
+                    if !skip_scalars(buf, &mut i, c) {
                         ret = Validity::Illegal;
                     }
                 }
@@ -806,11 +777,11 @@ pub(crate) fn skip_collection(buf: &[u8], start: &mut usize, max: usize) -> Vali
                     let outer = d.saturating_sub(1);
                     depth = outer.saturating_add(1);
                     let mode = stack.get(outer).copied().unwrap_or(0);
-                    if skip_space_and_comma(buf, &mut i, max) {
-                        if !skip_scalars(buf, &mut i, max, mode) {
+                    if skip_space_and_comma(buf, &mut i) {
+                        if !skip_scalars(buf, &mut i, mode) {
                             ret = Validity::Illegal;
                         }
-                    } else if i < max && !at(buf, i).is_some_and(|n| is_matching_bracket(mode, n)) {
+                    } else if at(buf, i).is_some_and(|n| !is_matching_bracket(mode, n)) {
                         // After closing a nested collection with no comma, the
                         // only legal next byte is the outer collection's own
                         // close.
@@ -858,21 +829,21 @@ pub fn validate(buf: &[u8]) -> Validity {
     }
 
     let mut i = 0usize;
-    skip_space(buf, &mut i, max);
+    skip_space(buf, &mut i);
 
     // A document that opens a collection cannot be a scalar, so the scalar
     // attempt is one the dispatch could only answer false to. The compiler
     // cannot know that; the grammar does.
     let mut ret = if at(buf, i).is_some_and(is_open_bracket) {
-        skip_collection(buf, &mut i, max)
-    } else if skip_any_scalar(buf, &mut i, max) {
+        skip_collection(buf, &mut i)
+    } else if skip_any_scalar(buf, &mut i) {
         Validity::Valid
     } else {
-        skip_collection(buf, &mut i, max)
+        skip_collection(buf, &mut i)
     };
 
     if ret == Validity::Valid && i < max {
-        skip_space(buf, &mut i, max);
+        skip_space(buf, &mut i);
         if i != max {
             ret = Validity::Illegal;
         }

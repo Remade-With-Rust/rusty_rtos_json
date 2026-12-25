@@ -145,7 +145,7 @@ pub struct Pair<'a> {
 // ---- the walkers ---------------------------------------------------------
 
 /// `nextValue`: the next value, scalar or collection, and where it ends.
-fn next_value(buf: &[u8], start: &mut usize, max: usize) -> Option<(usize, usize)> {
+fn next_value(buf: &[u8], start: &mut usize) -> Option<(usize, usize)> {
     let mut i = *start;
     let value_start = i;
 
@@ -169,8 +169,8 @@ fn next_value(buf: &[u8], start: &mut usize, max: usize) -> Option<(usize, usize
     // it does not skip space and has no other way in -- and stops at
     // `Illegal`. `a_collection_must_open_with_a_bracket` pins that.
     let found = match at(buf, i) {
-        Some(b'{' | b'[') => skip_collection(buf, &mut i, max) == Validity::Valid,
-        _ => skip_any_scalar(buf, &mut i, max),
+        Some(b'{' | b'[') => skip_collection(buf, &mut i) == Validity::Valid,
+        _ => skip_any_scalar(buf, &mut i),
     };
 
     if !found {
@@ -186,17 +186,13 @@ fn next_value(buf: &[u8], start: &mut usize, max: usize) -> Option<(usize, usize
 /// Returns `(key, key_length, value, value_length)`, with the key index
 /// already moved past its opening quote and the length already shortened by
 /// the two quotes.
-fn next_key_value_pair(
-    buf: &[u8],
-    start: &mut usize,
-    max: usize,
-) -> Option<(usize, usize, usize, usize)> {
+fn next_key_value_pair(buf: &[u8], start: &mut usize) -> Option<(usize, usize, usize, usize)> {
     let mut i = *start;
     let key_start = i;
 
     // The cursors and lengths in this walk wrap rather than saturate. Every
-    // one of them is already bounded: a cursor is below `max`, which is at
-    // most the buffer's length; `i - key_start` is at least two once
+    // one of them is already bounded: a cursor is at most the
+    // buffer's length; `i - key_start` is at least two once
     // `skip_string` has consumed a pair of quotes; and the array index stops
     // itself at `u32::MAX`. The saturation could not fire and cost a
     // conditional move on every pair of every document.
@@ -204,7 +200,7 @@ fn next_key_value_pair(
     // The two exceptions are the slice bounds below, and they are marked
     // where they are: saturation on a range's far end is what proves the
     // range well ordered, and wrapping it costs the bounds elision.
-    if !skip_string(buf, &mut i, max) {
+    if !skip_string(buf, &mut i) {
         return None;
     }
 
@@ -214,18 +210,18 @@ fn next_key_value_pair(
     // `skip_space` stops on a colon, so when the colon is already here the
     // scan it replaces was going to be a no-op. One comparison finds that
     // out; only a key with space after it pays for the scan as well.
-    if !(i < max && at(buf, i) == Some(b':')) {
-        skip_space(buf, &mut i, max);
+    if at(buf, i) != Some(b':') {
+        skip_space(buf, &mut i);
 
-        if !(i < max && at(buf, i) == Some(b':')) {
+        if at(buf, i) != Some(b':') {
             return None;
         }
     }
 
     i = i.wrapping_add(1);
-    skip_space(buf, &mut i, max);
+    skip_space(buf, &mut i);
 
-    let (value, value_length) = next_value(buf, &mut i, max)?;
+    let (value, value_length) = next_value(buf, &mut i)?;
 
     *start = i;
     Some((key, key_length, value, value_length))
@@ -306,25 +302,24 @@ fn key_bytes_present(hay: &[u8], key: &[u8]) -> bool {
 /// The first match wins, so a document with duplicate keys answers with the
 /// earlier one. That is the C's behaviour and it is worth knowing, because
 /// ECMA-404 does not say which should win.
-fn object_search(buf: &[u8], max: usize, query: &[u8]) -> Option<(usize, usize)> {
+fn object_search(buf: &[u8], query: &[u8]) -> Option<(usize, usize)> {
     let mut i = 0usize;
 
     // `skip_space` stops on a bracket, so when the bracket is already
     // here the scan it replaces was a no-op. See `next_key_value_pair`.
-    if !(i < max && at(buf, i) == Some(b'{')) {
-        skip_space(buf, &mut i, max);
+    if at(buf, i) != Some(b'{') {
+        skip_space(buf, &mut i);
 
-        if !(i < max && at(buf, i) == Some(b'{')) {
+        if at(buf, i) != Some(b'{') {
             return None;
         }
     }
 
     i = i.wrapping_add(1);
-    skip_space(buf, &mut i, max);
+    skip_space(buf, &mut i);
 
-    while i < max {
-        let Some((key, key_length, value, value_length)) = next_key_value_pair(buf, &mut i, max)
-        else {
+    while i < buf.len() {
+        let Some((key, key_length, value, value_length)) = next_key_value_pair(buf, &mut i) else {
             break;
         };
 
@@ -335,7 +330,7 @@ fn object_search(buf: &[u8], max: usize, query: &[u8]) -> Option<(usize, usize)>
             return Some((value, value_length));
         }
 
-        if !skip_space_and_comma(buf, &mut i, max) {
+        if !skip_space_and_comma(buf, &mut i) {
             break;
         }
     }
@@ -344,26 +339,26 @@ fn object_search(buf: &[u8], max: usize, query: &[u8]) -> Option<(usize, usize)>
 }
 
 /// `arraySearch`: the value at an index, by counting values in order.
-fn array_search(buf: &[u8], max: usize, query_index: u32) -> Option<(usize, usize)> {
+fn array_search(buf: &[u8], query_index: u32) -> Option<(usize, usize)> {
     let mut i = 0usize;
 
     // `skip_space` stops on a bracket, so when the bracket is already
     // here the scan it replaces was a no-op. See `next_key_value_pair`.
-    if !(i < max && at(buf, i) == Some(b'[')) {
-        skip_space(buf, &mut i, max);
+    if at(buf, i) != Some(b'[') {
+        skip_space(buf, &mut i);
 
-        if !(i < max && at(buf, i) == Some(b'[')) {
+        if at(buf, i) != Some(b'[') {
             return None;
         }
     }
 
     i = i.wrapping_add(1);
-    skip_space(buf, &mut i, max);
+    skip_space(buf, &mut i);
 
     let mut current: u32 = 0;
 
-    while i < max {
-        let Some((value, value_length)) = next_value(buf, &mut i, max) else {
+    while i < buf.len() {
+        let Some((value, value_length)) = next_value(buf, &mut i) else {
             break;
         };
 
@@ -373,7 +368,7 @@ fn array_search(buf: &[u8], max: usize, query_index: u32) -> Option<(usize, usiz
 
         // The `u32::MAX` half of this is the C's overflow guard, and it is
         // why the loop stops rather than wrapping to index zero.
-        if !skip_space_and_comma(buf, &mut i, max) || current == u32::MAX {
+        if !skip_space_and_comma(buf, &mut i) || current == u32::MAX {
             break;
         }
 
@@ -387,11 +382,11 @@ fn array_search(buf: &[u8], max: usize, query_index: u32) -> Option<(usize, usiz
 ///
 /// Returns the part's length, or `None` if it would be empty — which is how
 /// `.a` and `a..b` are refused.
-fn skip_query_part(query: &[u8], start: &mut usize, max: usize) -> Option<usize> {
+fn skip_query_part(query: &[u8], start: &mut usize) -> Option<usize> {
     let from = *start;
     let mut i = from;
 
-    while i < max {
+    while i < query.len() {
         match at(query, i) {
             Some(c) if c != QUERY_KEY_SEPARATOR && c != b'[' => i = i.wrapping_add(1),
             _ => break,
@@ -430,9 +425,9 @@ fn multi_search(buf: &[u8], query: &[u8]) -> Result<(usize, usize), NotFound> {
         let found = if at(query, i) == Some(b'[') {
             i = i.wrapping_add(1);
 
-            let query_index = skip_digits_value(query, &mut i, query_length).unwrap_or(-1);
+            let query_index = skip_digits_value(query, &mut i).unwrap_or(-1);
 
-            if query_index < 0 || i >= query_length || at(query, i) != Some(b']') {
+            if query_index < 0 || at(query, i) != Some(b']') {
                 return Err(NotFound::BadQuery);
             }
 
@@ -440,11 +435,11 @@ fn multi_search(buf: &[u8], query: &[u8]) -> Result<(usize, usize), NotFound> {
 
             // `query_index` is non-negative and at most MAX_INDEX_VALUE, so
             // this conversion cannot lose anything.
-            array_search(sub, length, query_index.unsigned_abs())
+            array_search(sub, query_index.unsigned_abs())
         } else {
             let query_start = i;
 
-            let Some(key_length) = skip_query_part(query, &mut i, query_length) else {
+            let Some(key_length) = skip_query_part(query, &mut i) else {
                 return Err(NotFound::BadQuery);
             };
 
@@ -471,7 +466,7 @@ fn multi_search(buf: &[u8], query: &[u8]) -> Result<(usize, usize), NotFound> {
             // last one found, which is a sub-slice of the whole, so absence
             // there is proof for that part too.
             if key_bytes_present(sub, key) {
-                object_search(sub, length, key)
+                object_search(sub, key)
             } else {
                 None
             }
@@ -484,7 +479,7 @@ fn multi_search(buf: &[u8], query: &[u8]) -> Result<(usize, usize), NotFound> {
         start = start.wrapping_add(value);
         length = value_length;
 
-        if i < query_length && at(query, i) == Some(QUERY_KEY_SEPARATOR) {
+        if at(query, i) == Some(QUERY_KEY_SEPARATOR) {
             i = i.wrapping_add(1);
         }
     }
@@ -575,11 +570,11 @@ pub fn iterate<'a>(
         return Err(Stopped::BadCursor);
     }
 
-    skip_space(buf, start, max);
+    skip_space(buf, start);
 
     if *next <= *start {
         *next = start.saturating_add(1);
-        skip_space(buf, next, max);
+        skip_space(buf, next);
     }
 
     // `skipSpace` above can push `start` to the end, which is why this is
@@ -590,13 +585,13 @@ pub fn iterate<'a>(
 
     let (key, key_length, value, value_length) = match opener {
         b'[' => {
-            let Some((value, value_length)) = next_value(buf, next, max) else {
+            let Some((value, value_length)) = next_value(buf, next) else {
                 return Err(Stopped::Exhausted);
             };
             (0usize, 0usize, value, value_length)
         }
         b'{' => {
-            let Some(found) = next_key_value_pair(buf, next, max) else {
+            let Some(found) = next_key_value_pair(buf, next) else {
                 return Err(Stopped::Exhausted);
             };
             found
@@ -604,7 +599,7 @@ pub fn iterate<'a>(
         _ => return Err(Stopped::NotACollection),
     };
 
-    let _ = skip_space_and_comma(buf, next, max);
+    let _ = skip_space_and_comma(buf, next);
 
     let Some(first) = at(buf, value) else {
         return Err(Stopped::Exhausted);
@@ -730,7 +725,7 @@ mod tests {
                 };
 
                 let mut at = 0usize;
-                if skip_collection(input, &mut at, length) == Validity::Valid {
+                if skip_collection(input, &mut at) == Validity::Valid {
                     assert!(
                         first == b'{' || first == b'[',
                         "a collection was valid opening with {first:#04x}"
@@ -776,13 +771,11 @@ mod tests {
         ];
 
         for input in INPUTS {
-            let max = input.len();
-
             let mut scalar_at = 0usize;
-            let scalar = skip_any_scalar(input, &mut scalar_at, max);
+            let scalar = skip_any_scalar(input, &mut scalar_at);
 
             let mut collection_at = 0usize;
-            let collection = skip_collection(input, &mut collection_at, max) == Validity::Valid;
+            let collection = skip_collection(input, &mut collection_at) == Validity::Valid;
 
             assert!(
                 !(scalar && collection),
