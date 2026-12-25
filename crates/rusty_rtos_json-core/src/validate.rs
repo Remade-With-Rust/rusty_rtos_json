@@ -289,121 +289,67 @@ fn hex_to_int(c: u8) -> u8 {
     }
 }
 
-/// `skipOneHexEscape`: `\uXXXX`.
-fn skip_one_hex_escape(buf: &[u8], start: &mut usize, out: &mut u16) -> bool {
-    let mut i = *start;
-    // `HEX_ESCAPE_LENGTH` is 6: the backslash, the `u`, and four digits.
-    let end = i.saturating_add(6);
-    let mut value = 0u16;
-
-    // `end < len` and NOT `<=`, which is the C's. It means the escape must be
-    // followed by at least one more byte -- and it always is, because a string
-    // still needs its closing quote.
-    if end > i
-        && end < buf.len()
-        && at(buf, i) == Some(b'\\')
-        && at(buf, i.saturating_add(1)) == Some(b'u')
-    {
-        // Four digits, unrolled, and validated with ONE test.
-        //
-        // `NOT_A_HEX_CHAR` is `0x10` and every real value is `0x0..=0xF`, so
-        // bit four is set exactly when a digit is not hex. OR the four
-        // together and that one bit answers for all of them -- where the
-        // byte-at-a-time loop carried a bound, a branch per digit and an
-        // `Option` per digit.
-        //
-        // A byte past the end reads as `0`, which is NUL, which is not a hex
-        // digit -- so an out-of-range escape fails through the same test
-        // rather than needing its own. `end < len` above means it cannot
-        // happen anyway.
-        i = i.saturating_add(2);
-        let n0 = hex_to_int(at(buf, i).unwrap_or(0));
-        let n1 = hex_to_int(at(buf, i.wrapping_add(1)).unwrap_or(0));
-        let n2 = hex_to_int(at(buf, i.wrapping_add(2)).unwrap_or(0));
-        let n3 = hex_to_int(at(buf, i.wrapping_add(3)).unwrap_or(0));
-        if (n0 | n1 | n2 | n3) & NOT_A_HEX_CHAR == 0 {
-            value =
-                (u16::from(n0) << 12) | (u16::from(n1) << 8) | (u16::from(n2) << 4) | u16::from(n3);
-            i = end;
-        }
+/// The top two of the four hex digits of the `\uXXXX` at `escape`, or `None`
+/// if any of the four is not one.
+///
+/// Two digits are enough, because the value is only ever asked whether it is a
+/// surrogate, and they answer: `D8..=DB` is a high one and `DC..=DF` a low one.
+///
+/// Seven bytes and not six, which is the C's `end < max`: the escape must be
+/// followed by at least one more byte, and it always is, because a string
+/// still needs its closing quote. The first two are the backslash and the `u`,
+/// which the caller has read.
+///
+/// `NOT_A_HEX_CHAR` is `0x10` and every real value is `0x0..=0xF`, so bit four
+/// is set exactly when a digit is not hex. OR the four together and that one
+/// bit answers for all of them.
+#[inline(always)]
+fn hex_digits(buf: &[u8], escape: usize) -> Option<u8> {
+    let [_, _, a, b, c, d, _] = buf.get(escape..)?.first_chunk::<7>()?;
+    let (a, b) = (hex_to_int(*a), hex_to_int(*b));
+    if (a | b | hex_to_int(*c) | hex_to_int(*d)) & NOT_A_HEX_CHAR != 0 {
+        return None;
     }
-
-    if i == end {
-        *out = value;
-        *start = i;
-        return true;
-    }
-    false
+    Some((a << 4) | b)
 }
 
-const fn is_high_surrogate(x: u16) -> bool {
-    x >= 0xD800 && x <= 0xDBFF
-}
-
-const fn is_low_surrogate(x: u16) -> bool {
-    x >= 0xDC00 && x <= 0xDFFF
-}
-
-/// `skipHexEscape`: one escape, or a surrogate PAIR.
+/// `skipHexEscape`: one escape, or a surrogate PAIR. Answers `from` when it
+/// is neither.
 ///
 /// A high surrogate must be followed by a low one, and a lone low surrogate is
 /// refused outright. That is stricter than "any four hex digits" and it is
 /// where several `i_` files in JSONTestSuite land.
-fn skip_hex_escape(buf: &[u8], start: &mut usize) -> bool {
-    let mut i = *start;
-    let mut value = 0u16;
-    let mut ret = false;
-
-    if skip_one_hex_escape(buf, &mut i, &mut value) {
-        if is_high_surrogate(value) {
-            if skip_one_hex_escape(buf, &mut i, &mut value) && is_low_surrogate(value) {
-                ret = true;
-            }
-        } else if is_low_surrogate(value) {
-            // A premature low surrogate: refused.
-        } else {
-            ret = true;
-        }
+fn skip_hex_escape(buf: &[u8], from: usize) -> usize {
+    let Some(first) = hex_digits(buf, from) else {
+        return from;
+    };
+    let next = from.wrapping_add(6);
+    if first & 0xF8 != 0xD8 {
+        return next;
     }
-
-    if ret {
-        *start = i;
+    if first < 0xDC
+        && at(buf, next) == Some(b'\\')
+        && at(buf, next.wrapping_add(1)) == Some(b'u')
+        && hex_digits(buf, next).is_some_and(|second| second & 0xFC == 0xDC)
+    {
+        return next.wrapping_add(6);
     }
-    ret
+    from
 }
 
-/// `skipEscape`.
+/// `skipEscape`: past the escape at `from`, whose backslash the caller has
+/// read, or `from` if it is not a legal one.
 ///
-/// Out of line on purpose, and this is where most of it is: the `u` arm's
-/// four hex digits and surrogate pairing needed callee-saved registers that
-/// [`skip_string`] then had to push and pop on every call, escape or no
-/// escape.
-///
-/// It only pays if [`skip_utf8_multibyte`] goes with it -- either one left
-/// inline still claims the registers, so outlining this one alone takes half
-/// as much off `search-ir` and puts nearly three times as much back on
-/// `json-ir`. Keeping the two-byte escapes here and outlining only the rest
-/// is worse than both, for the same reason: the match stays.
+/// Out of line on purpose. The `u` arm's digits and surrogate pairing need
+/// registers, and in line they are claimed in every frame that scans a string,
+/// escape or no escape. It only pays if [`skip_utf8_multibyte`] goes with it.
 #[inline(never)]
 fn skip_escape(buf: &[u8], from: usize) -> usize {
-    let mut i = from;
-
-    // An escape needs at least one byte after the backslash: without one the
-    // read below answers `None`.
-    if at(buf, i) == Some(b'\\') {
-        match at(buf, i.saturating_add(1)) {
-            // On a refusal this leaves `i` where it was.
-            Some(b'u') => {
-                skip_hex_escape(buf, &mut i);
-            }
-            Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
-                i = i.saturating_add(2);
-            }
-            _ => {}
-        }
+    match at(buf, from.wrapping_add(1)) {
+        Some(b'u') => skip_hex_escape(buf, from),
+        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => from.wrapping_add(2),
+        _ => from,
     }
-
-    i
 }
 
 /// Whether a byte ends a run of ordinary string bytes: the closing quote, an
