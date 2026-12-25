@@ -167,8 +167,8 @@ const fn is_continuation(c: u8) -> bool {
     (c as i8) < -0x40
 }
 
-/// `skipUTF8MultiByte`: past one multi-byte sequence, or `from` if it is not a
-/// legal one.
+/// `skipUTF8MultiByte`: past a run of multi-byte sequences, or `from` if one of
+/// them is not legal.
 ///
 /// The C decodes the value and then asks whether the encoding was the shortest
 /// (`shortestUTF8`) and the value a legal scalar. Both answers are already in
@@ -180,43 +180,52 @@ const fn is_continuation(c: u8) -> bool {
 /// * a second byte from `A0` up after `ED` is a surrogate.
 /// * `F5` and up, or a second byte from `90` up after `F4`, is past U+10FFFF.
 ///
+/// It stays for the whole run, because text in most of the world's scripts is
+/// one, and every return to the string loop sets its eight-byte run up again.
+///
 /// Out of line on purpose. Inlined, its registers are claimed in every frame
 /// that scans a string, including for the strings that are entirely ASCII. See
 /// the note on [`skip_escape`], which has to leave with it.
 #[inline(never)]
 fn skip_utf8_multibyte(buf: &[u8], from: usize) -> usize {
-    let Some(lead) = at(buf, from) else {
-        return from;
-    };
-    let mut i = from.wrapping_add(1);
-    let Some(second) = at(buf, i) else {
-        return from;
-    };
-    if lead < 0xC2 || !is_continuation(second) {
-        return from;
-    }
-    i = i.wrapping_add(1);
-    if lead < 0xE0 {
-        return i;
-    }
-    if !at(buf, i).is_some_and(is_continuation) {
-        return from;
-    }
-    i = i.wrapping_add(1);
-    if lead < 0xF0 {
-        if (lead == 0xE0 && second < 0xA0) || (lead == 0xED && second >= 0xA0) {
+    let mut i = from;
+    while let Some(lead) = at(buf, i) {
+        if lead < 0xC2 {
+            // ASCII ends the run. The rest are continuation bytes with nothing
+            // to continue, and the two over-long leads.
+            return if is_ascii(lead) { i } else { from };
+        }
+        i = i.wrapping_add(1);
+        let Some(second) = at(buf, i) else {
+            return from;
+        };
+        if !is_continuation(second) {
             return from;
         }
-        return i;
+        i = i.wrapping_add(1);
+        if lead < 0xE0 {
+            continue;
+        }
+        if !at(buf, i).is_some_and(is_continuation) {
+            return from;
+        }
+        i = i.wrapping_add(1);
+        if lead < 0xF0 {
+            if (lead == 0xE0 && second < 0xA0) || (lead == 0xED && second >= 0xA0) {
+                return from;
+            }
+            continue;
+        }
+        if !at(buf, i).is_some_and(is_continuation)
+            || lead > 0xF4
+            || (lead == 0xF0 && second < 0x90)
+            || (lead == 0xF4 && second >= 0x90)
+        {
+            return from;
+        }
+        i = i.wrapping_add(1);
     }
-    if !at(buf, i).is_some_and(is_continuation)
-        || lead > 0xF4
-        || (lead == 0xF0 && second < 0x90)
-        || (lead == 0xF4 && second >= 0x90)
-    {
-        return from;
-    }
-    i.wrapping_add(1)
+    i
 }
 
 /// `NOT_A_HEX_CHAR`.
