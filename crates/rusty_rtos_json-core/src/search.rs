@@ -363,7 +363,14 @@ fn array_search(buf: &[u8], query_index: u32) -> Option<(usize, usize)> {
     loop {
         let start = i;
         let found = match first {
-            Some(b'{' | b'[') => skip_collection(buf, &mut i) == Validity::Valid,
+            Some(b'{' | b'[') => {
+                // Lent a cursor of its own: one that a call can reach stays in
+                // memory for the whole walk, and most elements are scalars.
+                let mut end = i;
+                let valid = skip_collection(buf, &mut end) == Validity::Valid;
+                i = end;
+                valid
+            }
             _ => any_scalar(buf, first, &mut i),
         };
         if !found {
