@@ -143,6 +143,10 @@ pub struct Pair<'a> {
 }
 
 // ---- the walkers ---------------------------------------------------------
+//
+// Cursors wrap rather than saturate. Each one is at most the buffer's length, a
+// string that was scanned is at least its two quotes long, and every read and
+// slice is checked, so a wrap could only end in a refusal.
 
 /// `nextValue`: the next value, scalar or collection, and where it ends.
 fn next_value(buf: &[u8], start: &mut usize) -> Option<(usize, usize)> {
@@ -181,50 +185,17 @@ fn next_value(buf: &[u8], start: &mut usize) -> Option<(usize, usize)> {
     Some((value_start, i.wrapping_sub(value_start)))
 }
 
-/// The second half of `nextKeyValuePair`: the colon at or after `start`, and
-/// the value behind it.
+/// The colon of a pair, and the space around it.
 #[inline(always)]
-fn pair_value(buf: &[u8], start: &mut usize) -> Option<(usize, usize)> {
+fn skip_colon(buf: &[u8], start: &mut usize) -> bool {
     // The colon is nearly always the next byte, so it is asked for before the
     // space that may stand in front of it.
     if at(buf, *start) != Some(b':') && token(buf, start) != Some(b':') {
-        return None;
+        return false;
     }
     *start = start.wrapping_add(1);
     token_or_spaced(buf, start);
-    next_value(buf, start)
-}
-
-/// `nextKeyValuePair`: a `"key" : value` pair, and where it ends.
-///
-/// Returns `(key, key_length, value, value_length)`, with the key index
-/// already moved past its opening quote and the length already shortened by
-/// the two quotes.
-fn next_key_value_pair(buf: &[u8], start: &mut usize) -> Option<(usize, usize, usize, usize)> {
-    let mut i = *start;
-    let key_start = i;
-
-    // The cursors and lengths in this walk wrap rather than saturate. Every
-    // one of them is already bounded: a cursor is at most the
-    // buffer's length; `i - key_start` is at least two once
-    // `skip_string` has consumed a pair of quotes; and the array index stops
-    // itself at `u32::MAX`. The saturation could not fire and cost a
-    // conditional move on every pair of every document.
-    //
-    // The two exceptions are the slice bounds below, and they are marked
-    // where they are: saturation on a range's far end is what proves the
-    // range well ordered, and wrapping it costs the bounds elision.
-    if !skip_string(buf, &mut i) {
-        return None;
-    }
-
-    let key = key_start.wrapping_add(1);
-    let key_length = i.wrapping_sub(key_start).wrapping_sub(2);
-
-    let (value, value_length) = pair_value(buf, &mut i)?;
-
-    *start = i;
-    Some((key, key_length, value, value_length))
+    true
 }
 
 /// Where `key` next stands in quotes at or after `from`: the index of its first
@@ -333,11 +304,14 @@ fn object_search(buf: &[u8], query: &[u8]) -> Option<(usize, usize)> {
                 next_key(buf, end, query)?
             };
         }
-        let (value, value_length) = pair_value(buf, &mut i)?;
+        if !skip_colon(buf, &mut i) {
+            return None;
+        }
+        let found = next_value(buf, &mut i)?;
         // The length is still asked: a query with a quote or a backslash in it
         // can stand in quotes where the string has a different end.
         if key == next && end.wrapping_sub(key) == query.len() {
-            return Some((value, value_length));
+            return Some(found);
         }
         if !skip_space_and_comma(buf, &mut i) {
             return None;
@@ -565,64 +539,61 @@ pub fn iterate<'a>(
         return Err(Stopped::BadCursor);
     }
 
-    skip_space(buf, start);
+    let opener = token(buf, start);
 
     if *next <= *start {
         *next = start.saturating_add(1);
         skip_space(buf, next);
     }
 
-    // `skipSpace` above can push `start` to the end, which is why this is
-    // checked again rather than relying on the guard at the top.
-    let Some(opener) = at(buf, *start) else {
-        return Err(Stopped::Exhausted);
+    // The caller's cursor moves only when there is a pair to hand back.
+    let mut i = *next;
+    let (key, key_offset) = match opener {
+        Some(b'[') => (None, 0),
+        // `nextKeyValuePair`, up to the value.
+        Some(b'{') => {
+            let key = i.wrapping_add(1);
+            if !skip_string(buf, &mut i) {
+                return Err(Stopped::Exhausted);
+            }
+            let text = buf.get(key..i.wrapping_sub(1));
+            if !skip_colon(buf, &mut i) {
+                return Err(Stopped::Exhausted);
+            }
+            (text, key)
+        }
+        Some(_) => return Err(Stopped::NotACollection),
+        // The space in front pushed `start` to the end.
+        None => return Err(Stopped::Exhausted),
     };
 
-    let (key, key_length, value, value_length) = match opener {
-        b'[' => {
-            let Some((value, value_length)) = next_value(buf, next) else {
-                return Err(Stopped::Exhausted);
-            };
-            (0usize, 0usize, value, value_length)
-        }
-        b'{' => {
-            let Some(found) = next_key_value_pair(buf, next) else {
-                return Err(Stopped::Exhausted);
-            };
-            found
-        }
-        _ => return Err(Stopped::NotACollection),
-    };
-
-    let _ = skip_space_and_comma(buf, next);
-
+    let value = i;
     let Some(first) = at(buf, value) else {
         return Err(Stopped::Exhausted);
     };
+    if next_value(buf, &mut i).is_none() {
+        return Err(Stopped::Exhausted);
+    }
 
     let kind = kind_of(first);
-    let (offset, value_length) = if kind == Kind::String {
-        (value.saturating_add(1), value_length.saturating_sub(2))
+    let (offset, end) = if kind == Kind::String {
+        // The quotes. A string that was scanned has both.
+        (value.wrapping_add(1), i.wrapping_sub(1))
     } else {
-        (value, value_length)
+        (value, i)
     };
-
-    let Some(value_slice) = buf.get(offset..).and_then(|rest| rest.get(..value_length)) else {
+    let Some(slice) = buf.get(offset..end) else {
         return Err(Stopped::Exhausted);
     };
 
-    // Zero means "no key", which is the C's NULL. See `Pair::key`.
-    let key_slice = if key == 0 {
-        None
-    } else {
-        buf.get(key..).and_then(|rest| rest.get(..key_length))
-    };
+    let _ = skip_space_and_comma(buf, &mut i);
+    *next = i;
 
     Ok(Pair {
-        key: key_slice,
-        key_offset: if key_slice.is_some() { key } else { 0 },
+        key,
+        key_offset,
         offset,
-        value: value_slice,
+        value: slice,
         kind,
     })
 }
