@@ -60,7 +60,7 @@ pub enum Validity {
 /// | a generated `[bool; 256]`, one load | **+2.77%** | -0.32% |
 ///
 /// The mask's split sign is the short-circuit stating itself: better where
-/// whitespace is rare, worse where it is common. Contrast [`hex_to_int`],
+/// whitespace is rare, worse where it is common. Contrast [`hex_class`],
 /// where a table DID win -- three range checks with no dominant first arm
 /// have no short-circuit to lose.
 const fn is_space(c: u8) -> bool {
@@ -505,14 +505,14 @@ pub(crate) fn skip_digits_value(buf: &[u8], start: &mut usize) -> Option<i32> {
 }
 
 /// `skipDigits` with `outValue == NULL`: the end of the digits at `from`, which
-/// is `from` when there are none.
+/// is `from` when there are none, and the byte that ended them.
 #[inline(always)]
-fn digits_end(buf: &[u8], from: usize) -> usize {
-    let mut i = from;
-    while at(buf, i).is_some_and(is_digit) {
-        i = i.wrapping_add(1);
+fn digits_end(buf: &[u8], from: usize) -> (usize, Option<u8>) {
+    let mut rest = buf.get(from..).unwrap_or(&[]);
+    while let [b'0'..=b'9', tail @ ..] = rest {
+        rest = tail;
     }
-    i
+    (buf.len().wrapping_sub(rest.len()), rest.first().copied())
 }
 
 /// `skipNumber`, with `skipDecimals` and `skipExponent` in it.
@@ -535,18 +535,19 @@ fn skip_number(buf: &[u8], first: u8, start: &mut usize) -> bool {
         c = at(buf, i);
     }
     i = i.wrapping_add(1);
+    // The byte that ends one part is the byte that names the next.
+    let mut next;
     match c {
-        Some(b'0') => {}
-        Some(b'1'..=b'9') => i = digits_end(buf, i),
+        Some(b'0') => next = at(buf, i),
+        Some(b'1'..=b'9') => (i, next) = digits_end(buf, i),
         _ => return false,
     }
-    let mut next = at(buf, i);
     if next == Some(b'.') {
         let digits = i.wrapping_add(1);
-        let end = digits_end(buf, digits);
+        let (end, after) = digits_end(buf, digits);
         if end > digits {
             i = end;
-            next = at(buf, i);
+            next = after;
         }
     }
     if matches!(next, Some(b'e' | b'E')) {
@@ -554,7 +555,7 @@ fn skip_number(buf: &[u8], first: u8, start: &mut usize) -> bool {
         if matches!(at(buf, digits), Some(b'-' | b'+')) {
             digits = digits.wrapping_add(1);
         }
-        let end = digits_end(buf, digits);
+        let (end, _) = digits_end(buf, digits);
         if end > digits {
             i = end;
         }
