@@ -609,11 +609,12 @@ pub(crate) fn skip_any_scalar(buf: &[u8], start: &mut usize) -> bool {
 ///
 /// Splitting the body from the symbol hands the choice back to each site.
 /// The two below -- the array and object scalar walks, which is the whole of
-/// what `validate` does -- take it in line. `next_value` in the query walk
+/// what `validate` does -- take it in line, and so does `array_search`, whose
+/// elements are mostly scalars. `next_value` in the query walk
 /// keeps the call, and that is where the 3,972,988 was. Both instruments
 /// then win: search-ir -669,013 and json-ir -1,117,915.
 #[inline(always)]
-fn any_scalar(buf: &[u8], first: Option<u8>, start: &mut usize) -> bool {
+pub(crate) fn any_scalar(buf: &[u8], first: Option<u8>, start: &mut usize) -> bool {
     // One dispatch on the first byte instead of up to three failed parses.
     // JSON is unambiguous at the first character, so at most one of these can
     // succeed: `skip_string` needs `"`, each literal needs its own initial,

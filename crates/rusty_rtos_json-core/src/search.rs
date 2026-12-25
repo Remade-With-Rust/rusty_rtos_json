@@ -33,7 +33,7 @@
 //! is exactly where a reimplementation runs off the end.
 
 use crate::validate::{
-    Validity, at, skip_any_scalar, skip_collection, skip_digits_value, skip_space,
+    Validity, any_scalar, at, skip_any_scalar, skip_collection, skip_digits_value, skip_space,
     skip_space_and_comma, skip_string, token, token_or_spaced,
 };
 
@@ -346,43 +346,38 @@ fn object_search(buf: &[u8], query: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// `arraySearch`: the value at an index, by counting values in order.
+///
+/// The elements in front of it are mostly small scalars, and each one used to
+/// cost a call and its frame. They are scanned in line here.
 fn array_search(buf: &[u8], query_index: u32) -> Option<(usize, usize)> {
     let mut i = 0usize;
+    if token(buf, &mut i) != Some(b'[') {
+        return None;
+    }
+    i = i.wrapping_add(1);
+    let mut first = token(buf, &mut i);
 
-    // `skip_space` stops on a bracket, so when the bracket is already
-    // here the scan it replaces was a no-op. See `next_key_value_pair`.
-    if at(buf, i) != Some(b'[') {
-        skip_space(buf, &mut i);
-
-        if at(buf, i) != Some(b'[') {
+    // Counted down, so there is no index to overflow: the C stops at
+    // `UINT32_MAX` elements, and an index is never above `MAX_INDEX_VALUE`.
+    let mut left = query_index;
+    loop {
+        let start = i;
+        let found = match first {
+            Some(b'{' | b'[') => skip_collection(buf, &mut i) == Validity::Valid,
+            _ => any_scalar(buf, first, &mut i),
+        };
+        if !found {
             return None;
         }
-    }
-
-    i = i.wrapping_add(1);
-    skip_space(buf, &mut i);
-
-    let mut current: u32 = 0;
-
-    while i < buf.len() {
-        let Some((value, value_length)) = next_value(buf, &mut i) else {
-            break;
-        };
-
-        if current == query_index {
-            return Some((value, value_length));
+        if left == 0 {
+            return Some((start, i.wrapping_sub(start)));
         }
-
-        // The `u32::MAX` half of this is the C's overflow guard, and it is
-        // why the loop stops rather than wrapping to index zero.
-        if !skip_space_and_comma(buf, &mut i) || current == u32::MAX {
-            break;
+        if !skip_space_and_comma(buf, &mut i) {
+            return None;
         }
-
-        current = current.wrapping_add(1);
+        left = left.wrapping_sub(1);
+        first = at(buf, i);
     }
-
-    None
 }
 
 /// `skipQueryPart`: everything up to the next separator or `[`.
