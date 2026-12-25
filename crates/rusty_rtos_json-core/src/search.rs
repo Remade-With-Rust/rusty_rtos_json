@@ -219,17 +219,25 @@ fn skip_colon(buf: &[u8], start: &mut usize) -> bool {
 /// place in the key. The low five bits stand for the byte, which can only make
 /// a step shorter, and only the last [`KEY_TAIL`] bytes of a key are entered,
 /// so a long key is cheap to enter.
+///
+/// A key of one or two bytes makes steps too short to pay for the table, and so
+/// does a small object: [`near_key`] looks there.
 #[inline(never)]
 fn next_key(hay: &[u8], from: usize, key: &[u8]) -> Option<usize> {
     const SLOTS: usize = 32;
     const SLOT: u8 = 31;
     /// More than this is not worth entering, and it keeps a step in a byte.
     const KEY_TAIL: usize = 8;
+    /// With less than this to read, the table costs more than it steps over.
+    const NEAR: usize = 64;
 
     // The last pair of an object leaves no room for another key, and an object
     // of one pair is common. It is not worth entering the key to find that out.
     if from.wrapping_add(1).wrapping_add(key.len()) >= hay.len() {
         return None;
+    }
+    if hay.len().wrapping_sub(from) < NEAR || key.len() < 3 {
+        return near_key(hay, from, key);
     }
     let tail = key.get(key.len().saturating_sub(KEY_TAIL)..)?;
     // From the closing quote back to the last byte of the key is one, to the
@@ -268,6 +276,59 @@ fn next_key(hay: &[u8], from: usize, key: &[u8]) -> Option<usize> {
             }
             end = end.wrapping_add(usize::from(onward));
         }
+    }
+}
+
+/// [`next_key`] without a table: every byte is asked whether it is the first one
+/// of the key, eight to a bound.
+#[inline(never)]
+fn near_key(hay: &[u8], from: usize, key: &[u8]) -> Option<usize> {
+    let first = *key.first()?;
+    let mut i = from.wrapping_add(1);
+    loop {
+        while let Some([a, b, c, d, e, f, g, h]) = hay.get(i..).and_then(<[u8]>::first_chunk::<8>) {
+            if *a == first {
+                break;
+            }
+            if *b == first {
+                i = i.wrapping_add(1);
+                break;
+            }
+            if *c == first {
+                i = i.wrapping_add(2);
+                break;
+            }
+            if *d == first {
+                i = i.wrapping_add(3);
+                break;
+            }
+            if *e == first {
+                i = i.wrapping_add(4);
+                break;
+            }
+            if *f == first {
+                i = i.wrapping_add(5);
+                break;
+            }
+            if *g == first {
+                i = i.wrapping_add(6);
+                break;
+            }
+            if *h == first {
+                i = i.wrapping_add(7);
+                break;
+            }
+            i = i.wrapping_add(8);
+        }
+        let end = i.wrapping_add(key.len());
+        if at(hay, i)? == first
+            && at(hay, i.wrapping_sub(1)) == Some(b'"')
+            && at(hay, end) == Some(b'"')
+            && hay.get(i..end).is_some_and(|found| found.iter().eq(key))
+        {
+            return Some(i);
+        }
+        i = i.wrapping_add(1);
     }
 }
 
@@ -782,6 +843,8 @@ mod tests {
 
     /// [`next_key`] against the plain reading of its contract, over an alphabet
     /// whose bytes share their low five bits with the quote.
+    ///
+    /// Buffers up to 120 bytes and keys of one to twelve, so both searches answer.
     #[test]
     fn the_key_search_agrees_with_a_plain_scan() {
         const ALPHABET: [u8; 6] = [b'"', b'"', b'b', b'B', 0x02, b'a'];
@@ -794,18 +857,18 @@ mod tests {
         };
         let mut found = 0u32;
         for round in 0..200_000usize {
-            let mut hay = [b'a'; 40];
+            let mut hay = [b'a'; 120];
             for b in &mut hay {
                 *b = ALPHABET.get(draw(6)).copied().unwrap_or(b'a');
             }
-            let hay = hay.get(..draw(41)).unwrap_or(&[]);
+            let hay = hay.get(..draw(121)).unwrap_or(&[]);
             let mut key = [0u8; 12];
             for b in &mut key {
                 *b = ALPHABET.get(draw(6)).copied().unwrap_or(b'a');
             }
             let klen = 1 + round % 12;
             // Half of the keys are cut from the buffer, or long ones never hit.
-            let cut = draw(41);
+            let cut = draw(121);
             let key = match hay.get(cut..cut + klen) {
                 Some(cut) if round & 16 == 0 => cut,
                 _ => key.get(..klen).unwrap_or(&[]),
