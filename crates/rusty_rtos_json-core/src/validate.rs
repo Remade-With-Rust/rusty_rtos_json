@@ -245,7 +245,8 @@ const fn hex_value(c: u8) -> u8 {
     }
 }
 
-/// Every byte's hex value, or [`NOT_A_HEX_CHAR`].
+/// Every byte's hex value, or [`NOT_A_HEX_CHAR`], with [`ESCAPE_LETTER`] on
+/// the eight bytes that follow a backslash.
 ///
 /// **Generated from [`hex_value`]**, so the table and the rule it encodes
 /// cannot drift apart -- a hand-typed table is the classic way to ship a
@@ -260,6 +261,12 @@ const fn build_hex() -> [u8; 256] {
         #[allow(clippy::indexing_slicing)]
         {
             table[c] = hex_value(c as u8);
+            if matches!(
+                c as u8,
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't'
+            ) {
+                table[c] |= ESCAPE_LETTER;
+            }
         }
         c = c.saturating_add(1);
     }
@@ -268,6 +275,18 @@ const fn build_hex() -> [u8; 256] {
 
 /// See [`build_hex`].
 static HEX: [u8; 256] = build_hex();
+
+/// Set in [`HEX`] for the eight bytes that make a two-byte escape after a
+/// backslash. A hex value uses the low five bits, so this rides in the same
+/// table, which does not grow. [`hex_to_int`] masks it off.
+const ESCAPE_LETTER: u8 = 0x80;
+
+/// Whether `\c` is a two-byte escape.
+#[inline]
+fn is_escape_letter(c: u8) -> bool {
+    HEX.get(c as usize)
+        .is_some_and(|class| class & ESCAPE_LETTER != 0)
+}
 
 /// `hexToInt`, as one load.
 ///
@@ -281,7 +300,7 @@ static HEX: [u8; 256] = build_hex();
 #[inline]
 fn hex_to_int(c: u8) -> u8 {
     match HEX.get(c as usize) {
-        Some(value) => *value,
+        Some(class) => *class & 0x1F,
         // `u8 as usize` is below 256 and the table is 256 long, so this arm
         // is unreachable. Answering "not a hex char" rather than panicking is
         // what keeps this crate's no-panic property a property.
@@ -306,11 +325,15 @@ fn hex_to_int(c: u8) -> u8 {
 #[inline(always)]
 fn hex_digits(buf: &[u8], escape: usize) -> Option<u8> {
     let [_, _, a, b, c, d, _] = buf.get(escape..)?.first_chunk::<7>()?;
-    let (a, b) = (hex_to_int(*a), hex_to_int(*b));
-    if (a | b | hex_to_int(*c) | hex_to_int(*d)) & NOT_A_HEX_CHAR != 0 {
+    // Read straight from the table: `ESCAPE_LETTER` is not the bit tested
+    // here, the shift drops it from the first digit and the mask from the
+    // second. `b` and `f` carry it.
+    let class = |c: &u8| HEX.get(*c as usize).copied().unwrap_or(NOT_A_HEX_CHAR);
+    let (a, b) = (class(a), class(b));
+    if (a | b | class(c) | class(d)) & NOT_A_HEX_CHAR != 0 {
         return None;
     }
-    Some((a << 4) | b)
+    Some((a << 4) | (b & 0xF))
 }
 
 /// `skipHexEscape`: one escape, or a surrogate PAIR. Answers `from` when it
@@ -347,7 +370,7 @@ fn skip_hex_escape(buf: &[u8], from: usize) -> usize {
 fn skip_escape(buf: &[u8], from: usize) -> usize {
     match at(buf, from.wrapping_add(1)) {
         Some(b'u') => skip_hex_escape(buf, from),
-        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => from.wrapping_add(2),
+        Some(c) if is_escape_letter(c) => from.wrapping_add(2),
         _ => from,
     }
 }
@@ -858,6 +881,7 @@ pub fn is_valid(buf: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
     use super::*;
 
     /// The table IS the rule, for every byte there is.
@@ -913,5 +937,34 @@ mod tests {
         // And the same shape WITH four real digits is accepted, so the test
         // above is rejecting the digit and not the surrounding document.
         assert!(is_valid(br#"{"a":"\u0041"}"#.as_slice()));
+    }
+
+    /// Every one of the 65,536 `\uXXXX` escapes, in both cases: legal alone
+    /// exactly when it is not a surrogate.
+    ///
+    /// The table now carries a second fact in its high bit, and a probe that
+    /// let that bit reach the surrogate test refused `\u5b00` with all 318
+    /// corpus files and the query trace still agreeing. This is what sees it.
+    #[test]
+    fn every_escaped_code_unit_is_legal_unless_it_is_a_surrogate() {
+        for unit in 0..=u16::MAX {
+            let mut lower = *b"\"\\u0000\"";
+            let mut upper = lower;
+            for (k, shift) in [12, 8, 4, 0].into_iter().enumerate() {
+                let digit = usize::from(unit >> shift) & 0xF;
+                lower[k + 3] = b"0123456789abcdef"[digit];
+                upper[k + 3] = b"0123456789ABCDEF"[digit];
+            }
+            let legal = !(0xD800..=0xDFFF).contains(&unit);
+            assert_eq!(is_valid(&lower), legal, "\\u{unit:04x}");
+            assert_eq!(is_valid(&upper), legal, "\\u{unit:04X}");
+        }
+    }
+
+    /// The eight two-byte escapes, and no ninth.
+    #[test]
+    fn exactly_eight_letters_follow_a_backslash() {
+        let legal = (0..=u8::MAX).filter(|c| is_valid(&[b'"', b'\\', *c, b'"']));
+        assert!(legal.eq(*b"\"/\\bfnrt"));
     }
 }
