@@ -5,7 +5,54 @@ without a method is not a number. Counters before clocks; an external oracle
 before a self-metric; the method line names the machine, the pinning, the arm
 order and the null-arm floor for anything timed.
 
+## A key whose first byte is common, on rv32 (2026-12-25)
+
+A correction to `cb34d9b` in the entry below. It searched for the first byte of
+the key alone, and no row had a document in which that byte is common. A review
+found four small documents on which it cost 12 to 33 % more than its parent
+`c53d99b`, and two made for it on which it cost more than the base. They are now
+rows, with two more in which the byte is common behind a quote.
+
+`7605938` asks for the quote and the byte together, and only for keys of one or
+two bytes; a longer key goes to the table in a small object too.
+
+Method: `bench/rv32-ir/run.sh`, rv32imac, `-O2`, no LTO, rustc 1.98, QEMU
+`-icount`, retired instructions from `minstret`, 50 passes a row, all four
+columns with the same bench file. All anchors are the same in all of them, and
+the twenty-nine older rows count the same with the eight beside them.
+
+| row | keys asked for, and where | base `b7e4060` | `c53d99b` | `cb34d9b` | now | on base | on `c53d99b` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| q_hex | `api` `at` `age`, a hex digest | 190,064 | 113,964 | 149,514 | 112,214 | -41.0 % | -1.5 % |
+| q_prose | `e` `es`, an English sentence | 170,114 | 108,664 | 139,314 | 99,814 | -41.3 % | -8.1 % |
+| q_tilt | `ttl` `target`, words in `t` | 113,314 | 73,664 | 88,264 | 74,064 | -34.6 % | +0.5 % |
+| q_sensor | `status` `set` `seq`, words in `s` | 263,114 | 155,064 | 176,214 | 155,664 | -40.8 % | +0.4 % |
+| q_fill | `abcdef` `aaaaaa`, 45 times `a` | 57,614 | 49,264 | 103,414 | 49,664 | -13.8 % | +0.8 % |
+| q_run | `z` `y`, 300 times `z` | 407,764 | 289,014 | 430,814 | 202,064 | -50.4 % | -30.1 % |
+| q_series | `t5` `t9`, keys `t1` to `t6` | 133,064 | 81,914 | 88,314 | 84,814 | -36.3 % | +3.5 % |
+| q_list | `ax` `a`, a list of `"a"` and `"ab"` | 105,514 | 75,814 | 80,914 | 76,964 | -27.1 % | +1.5 % |
+
+What it gives back of `cb34d9b`: q_values +7.0 % (87,614, which is +0.7 % on
+`c53d99b`), q_quotes +5.0 % (57,314; 31,950 of the 34,700 it had gained stay),
+q_hits +0.5 %, q_pretty +0.1 %, q_deep +0.0 %. Down as well: q_bad -3.3 %, q_python
+-1.0 %, q_misses -0.6 %, q_longkey -0.2 %. The other rows do not move. The sum over
+all 37 rows is 10,675,662 at `c53d99b`, 10,923,162 at `cb34d9b` and 10,525,762 now;
+over the 29 older ones the change alone is +4,100. The linked crate is 2,973
+instructions of code, 7 more.
+
+| tried, against what was kept | result |
+|---|---:|
+| quote and first byte, small objects under 64 bytes too: q_sensor +11.4 %, q_tilt +8.1 % on `c53d99b` | not kept |
+| the kept form, objects under 56 bytes too: q_values -6.8 %, four rows 3 to 4 % dearer | +9,550 |
+| the kept form, keys of three bytes too: q_sensor +4.9 % | +4,850 |
+| the last byte and the quote behind it: q_series -12.9 %, q_list -10.0 %, q_run +13.1 %, q_quotes +8.0 % | +22,500 |
+| the same in the loop of `cb34d9b`: q_quotes 63,164, over the base | +19,450 |
+| six / twelve to a bound; twelve is a longer body for 0.07 % | +13,700 / -7,050 |
+
 ## Short runs of space and small objects on rv32 (2026-12-25)
+
+*The figures of `cb34d9b` here are for documents in which the first byte of the
+key is rare. The entry above has the others, and what replaced it.*
 
 A correction to the entry below. Its twenty rows had one shape of whitespace,
 wide indentation, and one document to miss in, a large one. Nine rows were added
@@ -18,7 +65,7 @@ QEMU `-icount`, retired instructions from `minstret`, 50 passes a row. The base
 is `b7e4060` with the new bench file; "was" is `8982372`. All anchors unmoved,
 and the twenty older rows count the same with the nine beside them.
 
-| row | what | base | was | now | now against base |
+| row | what | base | was | at `cb34d9b` | that against base |
 |---|---|---:|---:|---:|---:|
 | v_spaced | one space around every token | 49,606 | 69,806 | 46,606 | -6.0 % |
 | v_tabs | tabs, CRLF | 43,956 | 56,256 | 43,756 | -0.5 % |
@@ -33,6 +80,11 @@ and the twenty older rows count the same with the nine beside them.
 Two rows are over the base and stay there: 14 instructions a search in `{}`, and
 30 in an object of one pair that is not the one asked for.
 
+The review measured more documents, which are not rows here. A run of 200 spaces
+costs 34.8 % more after `e47a315` than before it, still 38 % under the base. A
+space in front of every comma is 2.7 % over the base, and line breaks without
+indentation are 1.9 % over it.
+
 | commit | what | row | before → after | | all 29 rows | worst rise |
 |---|---|---|---:|---:|---:|---|
 | `e47a315` | one space needs no call, and a run goes four to a bound | v_spaced | 69,806 → 46,606 | -33.2 % | -123,250 | none |
@@ -42,8 +94,9 @@ Two rows are over the base and stay there: 14 instructions a search in `{}`, and
 Of the older twenty, against `8982372`: v_pretty -8.6 %, v_rejects -0.5 %, q_hits
 -0.5 %, q_bad -3.2 %, q_records -0.5 %, q_pretty -3.4 %, i_objects -1.8 %, i_arrays
 -0.7 %, q_deep -0.0 %; up, q_misses +4,600 (+1.0 %) and q_longkey +600 (+0.2 %); the
-other nine do not move. The twenty are now 9,201,698, -33.2 % on the base. The
-linked crate is 2,966 instructions of code, where the base is 2,927.
+other nine do not move. The twenty were then 9,201,698, -33.2 % on the base, and
+are 9,198,948 with the entry above. The linked crate was 2,966 instructions of
+code, where the base is 2,927.
 
 What did not work, sums over the 29 rows against the parent then:
 
