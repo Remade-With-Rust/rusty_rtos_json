@@ -1,6 +1,6 @@
 //! rv32imac instruction rows for `rusty_rtos_json-core`.
 //!
-//! Thirty-five rows, each one shape of document or query, so a change that helps one
+//! Thirty-seven rows, each one shape of document or query, so a change that helps one
 //! shape and costs another shows both. Every row folds EVERY observable of
 //! every answer (status, offsets, lengths, kind) into its anchor, and every
 //! document and query goes in through `black_box`.
@@ -12,7 +12,8 @@
 //!   malformed queries. `q_empty` to `q_python` are small objects, where what a
 //!   search sets up before it starts is most of its cost. `q_hex` to `q_run`
 //!   ask for keys whose first byte is common in the document, the last two in
-//!   a value made to be nothing else.
+//!   a value made to be nothing else; in `q_series` and `q_list` it is common
+//!   behind a quote.
 //! * `i_*`  `iterate` driven until it refuses.
 #![no_std]
 #![no_main]
@@ -114,6 +115,10 @@ const SENSOR: &[u8] = br#"{"sensor":"s1","samples":5,"scale":"si","state":"ss","
 /// Forty-five times the first byte of both keys, then three hundred times.
 const FILL: &[u8] = br#"{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","n":1}"#;
 const RUN: &[u8] = &run();
+/// Keys that differ in their last byte only.
+const SERIES: &[u8] = br#"{"t1":20.5,"t2":21,"t3":19,"t4":22.5,"t5":23,"t6":20}"#;
+/// Strings that are, or start with, the key asked for.
+const LIST: &[u8] = br#"{"k":["a","a","ab","a","a","ab","a","a","ab","a","a","ab"],"n":1}"#;
 const fn run() -> [u8; 314] {
     let (head, tail) = (br#"{"k":""#, br#"","y":1}"#);
     let mut doc = [b'z'; 314];
@@ -229,6 +234,8 @@ fn main() -> ! {
     row("q_sensor", || searches(SENSOR, &[b"status", b"set", b"seq"]));
     row("q_fill", || searches(FILL, &[b"abcdef", b"aaaaaa"]));
     row("q_run", || searches(RUN, &[b"z", b"y"]));
+    row("q_series", || searches(SERIES, &[b"t5", b"t9"]));
+    row("q_list", || searches(LIST, &[b"ax", b"a"]));
     row("i_objects", || iterates(&[SHADOW, LONGKEY, PRETTY]));
     row("i_arrays", || iterates(&[ARRAY, RECORDS, STRINGS, b"[]", b"42", b""]));
     pass()
