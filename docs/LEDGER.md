@@ -40,6 +40,18 @@ all 37 rows is 10,675,662 at `c53d99b`, 10,923,162 at `cb34d9b` and 10,525,762 n
 over the 29 older ones the change alone is +4,100. The linked crate is 2,973
 instructions of code, 7 more.
 
+**An independent review found worse than these rows show.** Its documents are not
+in the bench; all counts are its own, by the same method.
+
+- On `c53d99b` the worst is not q_series. Thirty keys `t0` to `tt` asked for `tz`,
+  `tt` and `t5`: 398,964 -> 442,764 (+11.0 %; on base -43.5 %). Thirty empty
+  strings asked for keys that begin with a quote: 200,064 -> 209,864 (+4.9 %).
+- On `cb34d9b`, a small device document asked for keys of three letters or more
+  gives back 3 to 5 %: `{"led":true,"fan":"auto","set":21}` asked for all three,
+  83,014 -> 87,014. It stays 24 to 35 % under the base.
+- Over the base, besides q_empty and q_tinymiss: that same document asked for two
+  keys it does not have, 30,864 -> 32,914 (+6.6 %).
+
 | tried, against what was kept | result |
 |---|---:|
 | quote and first byte, small objects under 64 bytes too: q_sensor +11.4 %, q_tilt +8.1 % on `c53d99b` | not kept |
