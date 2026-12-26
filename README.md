@@ -263,6 +263,12 @@ to query JSON on a device — sits well above that. A caller that only ever asks
 for keys it knows are present would be better off without it, and now has the
 number to decide.
 
+Both tables describe the scan as it first landed. Since 2026-12-25 the first key
+is compared before anything is scanned for, the scan of anything but a short key or
+a small object reads one byte in every few,
+and the place it finds stands in for the later compares, so a hit pays less. The
+break-even has not been measured again; the counts since are in the ledger.
+
 A first-byte prefilter was landed and then **reverted** on exactly this
 evidence: it won 0.9% on the cross product and cost 4.1% on hits, paying only
 above ~62% absence. Two further ideas were sized offline and pruned unbuilt —

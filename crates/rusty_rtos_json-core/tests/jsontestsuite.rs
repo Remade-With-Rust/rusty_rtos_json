@@ -80,6 +80,81 @@ fn we_agree_with_corejson_on_every_file() {
     );
 }
 
+/// `JSON_Validate`'s whole answer for every file and every prefix of it, from
+/// `oracle/run.sh status`: `<name> <the file> <the prefixes, from no bytes up>`,
+/// a letter each, and `-` where the file is empty or over a thousand bytes.
+const STATUS: &str = include_str!("../../../oracle/status.trace");
+
+/// The letter `oracle/status_driver.c` prints for a status.
+fn letter(status: Validity) -> char {
+    match status {
+        Validity::Valid => 'V',
+        Validity::Illegal => 'I',
+        Validity::Partial => 'P',
+        Validity::MaxDepthExceeded => 'D',
+        Validity::BadParameter => 'B',
+    }
+}
+
+/// The REASON for a refusal is coreJSON's too, at every place a file can be cut.
+///
+/// A caller that reads a stream waits for more bytes on `Partial` and drops the
+/// document on `Illegal`, and [`we_agree_with_corejson_on_every_file`] cannot
+/// tell the two apart: its trace has one letter for both.
+#[test]
+fn the_reason_for_a_refusal_is_corejsons_on_every_file_and_prefix() {
+    let mut files = 0usize;
+    let mut seen = std::collections::BTreeMap::new();
+    let mut disagreed = Vec::new();
+
+    for line in STATUS.lines() {
+        let mut fields = line.split(' ');
+        let (Some(name), Some(whole), Some(prefixes), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            panic!("a row the driver does not print: {line}");
+        };
+        let bytes = std::fs::read(corpus().join(name)).expect("the corpus is complete");
+        files += 1;
+
+        let cut = if prefixes == "-" { "" } else { prefixes };
+        assert!(
+            cut.is_empty() || cut.len() == bytes.len(),
+            "{name} is {} bytes and the C was asked about {}",
+            bytes.len(),
+            cut.len()
+        );
+
+        for (n, theirs) in cut
+            .chars()
+            .enumerate()
+            .chain(whole.chars().map(|c| (bytes.len(), c)))
+        {
+            let ours = letter(validate(bytes.get(..n).expect("n is within the file")));
+            *seen.entry(theirs).or_insert(0u32) += 1;
+            if ours != theirs {
+                disagreed.push(format!(
+                    "  {name}, first {n} bytes: C {theirs}, ours {ours}"
+                ));
+            }
+        }
+    }
+
+    assert_eq!(files, 318, "the oracle has {files} rows, not 318");
+    // The guard: the trace has to hold every reason, and the two that a stream
+    // depends on in number.
+    for (reason, at_least) in [('V', 100), ('I', 2_000), ('P', 300), ('D', 100), ('B', 300)] {
+        let count = seen.get(&reason).copied().unwrap_or(0);
+        assert!(count >= at_least, "only {count} answers of {reason}");
+    }
+    assert!(
+        disagreed.is_empty(),
+        "{} answers are not coreJSON's:\n{}",
+        disagreed.len(),
+        disagreed.join("\n")
+    );
+}
+
 /// K7's headline: the suite at 100 %.
 ///
 /// `y_` must be accepted and `n_` must be rejected. `i_` is

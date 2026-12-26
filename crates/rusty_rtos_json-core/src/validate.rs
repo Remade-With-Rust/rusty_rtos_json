@@ -60,7 +60,7 @@ pub enum Validity {
 /// | a generated `[bool; 256]`, one load | **+2.77%** | -0.32% |
 ///
 /// The mask's split sign is the short-circuit stating itself: better where
-/// whitespace is rare, worse where it is common. Contrast [`hex_to_int`],
+/// whitespace is rare, worse where it is common. Contrast [`byte_class`],
 /// where a table DID win -- three range checks with no dominant first arm
 /// have no short-circuit to lose.
 const fn is_space(c: u8) -> bool {
@@ -97,16 +97,6 @@ const fn is_close_bracket(c: u8) -> bool {
     c == b'}' || c == b']'
 }
 
-/// `isMatchingBracket_`.
-///
-/// Both pairs are two apart in ASCII -- `[` `]` are 0x5B 0x5D and `{` `}`
-/// are 0x7B 0x7D -- so the distance answers first and the opener is checked
-/// only when it matches. That second test is what keeps this a predicate
-/// about brackets rather than about any two bytes two apart.
-const fn is_matching_bracket(open: u8, close: u8) -> bool {
-    open.wrapping_add(2) == close && is_open_bracket(open)
-}
-
 /// The byte at `i`, or `None` past the end. Every scanner reads through this,
 /// so "past the end" is a value rather than a panic.
 ///
@@ -116,7 +106,7 @@ const fn is_matching_bracket(open: u8, close: u8) -> bool {
 /// -- leaves all eleven tests passing, including 20,000 fuzz documents, every
 /// truncation of six valid documents, every single-byte corruption of a
 /// seventh, and all 318 corpus files. So no caller reads out of bounds today:
-/// every scanner establishes `i < max` first.
+/// every scanner establishes `i < len` first.
 ///
 /// The `Option` stays anyway, because that property holds only while every
 /// caller is right, and a scanner edited later would lose it silently. The two
@@ -129,102 +119,147 @@ pub(crate) fn at(buf: &[u8], i: usize) -> Option<u8> {
 
 // ---- the scanners --------------------------------------------------------
 
-/// `skipSpace`.
-pub(crate) fn skip_space(buf: &[u8], start: &mut usize, max: usize) {
-    let mut i = *start;
-    while i < max {
-        match at(buf, i) {
-            Some(c) if is_space(c) => i = i.saturating_add(1),
-            _ => break,
+/// `skipSpace`, answering with the byte it stops on.
+///
+/// Most tokens have no space in front of them, and every byte above a space
+/// ends the skip, so one comparison settles those. The run itself is out of
+/// line: it was inlined into the collection walker at four places, and its
+/// constants sat in registers the walk wanted.
+#[inline(always)]
+pub(crate) fn token(buf: &[u8], i: &mut usize) -> Option<u8> {
+    match at(buf, *i) {
+        Some(c) if c > b' ' => Some(c),
+        None => None,
+        Some(_) => {
+            *i = space_run(buf, *i);
+            at(buf, *i)
         }
     }
-    *start = i;
 }
 
-/// `countHighBits`.
-const fn count_high_bits(c: u8) -> usize {
-    let mut n = c;
-    let mut i = 0usize;
-    while (n & 0x80) != 0 {
-        i = i.saturating_add(1);
-        n = (n & 0x7F) << 1;
+/// [`token`] where one space is as likely as none: a writer that spaces its
+/// output puts one there, so it is not worth a call.
+///
+/// The validator asks for it everywhere but in front of a comma, where the
+/// writers that space their output put nothing either. There it takes 15% off a
+/// document that has one, and costs a compact one 1% to 3%.
+#[inline(always)]
+pub(crate) fn token_or_spaced(buf: &[u8], i: &mut usize) -> Option<u8> {
+    // The token itself is asked for first, so a compact document pays nothing.
+    let c = at(buf, *i)?;
+    if c > b' ' {
+        return Some(c);
+    }
+    if c == b' ' {
+        *i = i.wrapping_add(1);
+        if let Some(after) = at(buf, *i).filter(|after| *after > b' ') {
+            return Some(after);
+        }
+    }
+    *i = space_run(buf, *i);
+    at(buf, *i)
+}
+
+/// `skipSpace`.
+#[inline(always)]
+pub(crate) fn skip_space(buf: &[u8], start: &mut usize) {
+    token(buf, start);
+}
+
+/// The end of the run of whitespace at `from`.
+///
+/// Four bytes to a bound, and one load to class each: a line break and its
+/// indentation is three or four bytes with tabs and five to thirteen with
+/// spaces, and the four comparisons of [`is_space`] are slowest for a carriage
+/// return, which is in every one of them where lines end in CRLF.
+#[inline(never)]
+fn space_run(buf: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while let Some([a, b, c, d]) = buf.get(i..).and_then(<[u8]>::first_chunk::<4>) {
+        if byte_class(*a) & SPACE == 0 {
+            return i;
+        }
+        if byte_class(*b) & SPACE == 0 {
+            return i.wrapping_add(1);
+        }
+        if byte_class(*c) & SPACE == 0 {
+            return i.wrapping_add(2);
+        }
+        if byte_class(*d) & SPACE == 0 {
+            return i.wrapping_add(3);
+        }
+        i = i.wrapping_add(4);
+    }
+    while at(buf, i).is_some_and(is_space) {
+        i = i.wrapping_add(1);
     }
     i
 }
 
-/// `shortestUTF8`: is this the shortest encoding of this value, and is the
-/// value a legal scalar?
-///
-/// Rejecting an over-long encoding is a security property, not a nicety: the
-/// classic exploit is smuggling an ASCII character past a filter as a
-/// two-byte sequence.
-const fn shortest_utf8(length: usize, value: u32) -> bool {
-    let (min, max) = match length {
-        2 => (1u32 << 7, (1u32 << 11) - 1),
-        3 => (1u32 << 11, (1u32 << 16) - 1),
-        _ => (1u32 << 16, 0x10_FFFF),
-    };
-    value >= min && value <= max && (value < 0xD800 || value > 0xDFFF)
+/// `10xxxxxx`: a continuation byte. As a signed byte, the lowest quarter.
+const fn is_continuation(c: u8) -> bool {
+    (c as i8) < -0x40
 }
 
-/// `skipUTF8MultiByte`.
+/// `skipUTF8MultiByte`: past a run of multi-byte sequences, or `from` if one of
+/// them is not legal.
 ///
-/// Out of line on purpose. Inlined, its leading-bit count and its
-/// shortest-form table live inside [`skip_string`]'s frame and are paid for
-/// by every string, including the ones that are entirely ASCII. See the note
-/// on [`skip_escape`], which has to leave with it.
+/// The C decodes the value and then asks whether the encoding was the shortest
+/// (`shortestUTF8`) and the value a legal scalar. Both answers are already in
+/// the first two bytes, so nothing is decoded here:
+///
+/// * `C0`, `C1` and a second byte below `A0` after `E0`, or below `90` after
+///   `F0`, are the over-long forms. Refusing those is a security property and
+///   not a nicety: they smuggle an ASCII character past a filter.
+/// * a second byte from `A0` up after `ED` is a surrogate.
+/// * `F5` and up, or a second byte from `90` up after `F4`, is past U+10FFFF.
+///
+/// It stays for the whole run, because text in most of the world's scripts is
+/// one, and every return to the string loop sets its eight-byte run up again.
+///
+/// Out of line on purpose. Inlined, its registers are claimed in every frame
+/// that scans a string, including for the strings that are entirely ASCII. See
+/// the note on [`skip_escape`], which has to leave with it.
 #[inline(never)]
-fn skip_utf8_multibyte(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    let mut i = *start;
-    let Some(first) = at(buf, i) else {
-        return false;
-    };
-    // `> 0xC1` rejects the two over-long lead bytes; `< 0xF5` rejects
-    // anything above U+10FFFF.
-    if !(first > 0xC1 && first < 0xF5) {
-        return false;
-    }
-
-    let bit_count = count_high_bits(first);
-    let shift = 7usize.saturating_sub(bit_count);
-    let mut value = u32::from(first) & ((1u32 << shift).saturating_sub(1));
-
-    // The bit count is one greater than the number of continuation bytes.
-    let mut j = bit_count.saturating_sub(1);
-    while j > 0 {
-        i = i.saturating_add(1);
-        if i >= max {
-            break;
+fn skip_utf8_multibyte(buf: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while let Some(lead) = at(buf, i) {
+        if lead < 0xC2 {
+            // ASCII ends the run. The rest are continuation bytes with nothing
+            // to continue, and the two over-long leads.
+            return if is_ascii(lead) { i } else { from };
         }
-        let Some(c) = at(buf, i) else { break };
-        // Continuation bytes must match 10xxxxxx.
-        if (c & 0xC0) != 0x80 {
-            break;
+        i = i.wrapping_add(1);
+        let Some(second) = at(buf, i) else {
+            return from;
+        };
+        if !is_continuation(second) {
+            return from;
         }
-        value = (value << 6) | u32::from(c & 0x3F);
-        j = j.saturating_sub(1);
-    }
-
-    if j == 0 && shortest_utf8(bit_count, value) {
-        *start = i.saturating_add(1);
-        return true;
-    }
-    false
-}
-
-/// `skipUTF8`.
-fn skip_utf8(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    if *start >= max {
-        return false;
-    }
-    match at(buf, *start) {
-        Some(c) if is_ascii(c) => {
-            *start = start.saturating_add(1);
-            true
+        i = i.wrapping_add(1);
+        if lead < 0xE0 {
+            continue;
         }
-        Some(_) => skip_utf8_multibyte(buf, start, max),
-        None => false,
+        if !at(buf, i).is_some_and(is_continuation) {
+            return from;
+        }
+        i = i.wrapping_add(1);
+        if lead < 0xF0 {
+            if (lead == 0xE0 && second < 0xA0) || (lead == 0xED && second >= 0xA0) {
+                return from;
+            }
+            continue;
+        }
+        if !at(buf, i).is_some_and(is_continuation)
+            || lead > 0xF4
+            || (lead == 0xF0 && second < 0x90)
+            || (lead == 0xF4 && second >= 0x90)
+        {
+            return from;
+        }
+        i = i.wrapping_add(1);
     }
+    i
 }
 
 /// `NOT_A_HEX_CHAR`.
@@ -244,7 +279,9 @@ const fn hex_value(c: u8) -> u8 {
     }
 }
 
-/// Every byte's hex value, or [`NOT_A_HEX_CHAR`].
+/// Every byte's hex value, or [`NOT_A_HEX_CHAR`], with [`ESCAPE_LETTER`] on
+/// the eight bytes that follow a backslash and [`SPACE`] on the four that are
+/// whitespace.
 ///
 /// **Generated from [`hex_value`]**, so the table and the rule it encodes
 /// cannot drift apart -- a hand-typed table is the classic way to ship a
@@ -259,6 +296,15 @@ const fn build_hex() -> [u8; 256] {
         #[allow(clippy::indexing_slicing)]
         {
             table[c] = hex_value(c as u8);
+            if matches!(
+                c as u8,
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't'
+            ) {
+                table[c] |= ESCAPE_LETTER;
+            }
+            if is_space(c as u8) {
+                table[c] |= SPACE;
+            }
         }
         c = c.saturating_add(1);
     }
@@ -268,195 +314,180 @@ const fn build_hex() -> [u8; 256] {
 /// See [`build_hex`].
 static HEX: [u8; 256] = build_hex();
 
-/// `hexToInt`, as one load.
+/// Set in [`HEX`] for the eight bytes that make a two-byte escape after a
+/// backslash. A hex value uses the low five bits, so this rides in the same
+/// table, which does not grow.
+const ESCAPE_LETTER: u8 = 0x40;
+
+/// Set in [`HEX`] for the four bytes [`is_space`] names. It is the sign bit, so
+/// asking for it is the branch and nothing in front of it.
+const SPACE: u8 = 0x80;
+
+/// `hexToInt`, as one load: the hex value in the low five bits,
+/// [`ESCAPE_LETTER`], and [`SPACE`].
 ///
 /// The three range arms this replaces cost a comparison pair each, and a
-/// `\uXXXX` pays them four times -- eight across a surrogate pair. `json-ir`
-/// put **7.6%** of its whole total in `skip_hex_escape`.
-///
-/// That share is why fifteen earlier wins in this file went straight past it:
-/// they were all measured on `search-ir`, whose documents carry no hex escape
-/// at all, so the function was never once hot in the instrument being read.
+/// `\uXXXX` pays them four times -- eight across a surrogate pair. That went
+/// unseen while the only instrument was one whose documents carry no escape.
 #[inline]
-fn hex_to_int(c: u8) -> u8 {
-    match HEX.get(c as usize) {
-        Some(value) => *value,
-        // `u8 as usize` is below 256 and the table is 256 long, so this arm
-        // is unreachable. Answering "not a hex char" rather than panicking is
-        // what keeps this crate's no-panic property a property.
-        None => NOT_A_HEX_CHAR,
+fn byte_class(c: u8) -> u8 {
+    // `u8 as usize` is below 256 and the table is 256 long, so the fallback is
+    // unreachable. Answering "not a hex char" rather than panicking is what
+    // keeps this crate's no-panic property a property.
+    HEX.get(c as usize).copied().unwrap_or(NOT_A_HEX_CHAR)
+}
+
+/// The top two of the four hex digits of the `\uXXXX` at `escape`, or `None`
+/// if any of the four is not one.
+///
+/// Two digits are enough, because the value is only ever asked whether it is a
+/// surrogate, and they answer: `D8..=DB` is a high one and `DC..=DF` a low one.
+///
+/// Seven bytes and not six, which is the C's `end < max`: the escape must be
+/// followed by at least one more byte, and it always is, because a string
+/// still needs its closing quote. The first two are the backslash and the `u`,
+/// which the caller has read.
+///
+/// `NOT_A_HEX_CHAR` is `0x10` and every real value is `0x0..=0xF`, so bit four
+/// is set exactly when a digit is not hex. OR the four together and that one
+/// bit answers for all of them.
+#[inline(always)]
+fn hex_digits(buf: &[u8], escape: usize) -> Option<u8> {
+    let [_, _, a, b, c, d, _] = buf.get(escape..)?.first_chunk::<7>()?;
+    // `b` and `f` carry `ESCAPE_LETTER` too. It is not the bit tested here, and
+    // the shift drops it from the first digit and the mask from the second.
+    let (a, b) = (byte_class(*a), byte_class(*b));
+    if (a | b | byte_class(*c) | byte_class(*d)) & NOT_A_HEX_CHAR != 0 {
+        return None;
     }
+    Some((a << 4) | (b & 0xF))
 }
 
-/// `skipOneHexEscape`: `\uXXXX`.
-fn skip_one_hex_escape(buf: &[u8], start: &mut usize, max: usize, out: &mut u16) -> bool {
-    let mut i = *start;
-    // `HEX_ESCAPE_LENGTH` is 6: the backslash, the `u`, and four digits.
-    let end = i.saturating_add(6);
-    let mut value = 0u16;
-
-    // `end < max` and NOT `<=`, which is the C's. It means the escape must be
-    // followed by at least one more byte -- and it always is, because a string
-    // still needs its closing quote.
-    if end > i
-        && end < max
-        && at(buf, i) == Some(b'\\')
-        && at(buf, i.saturating_add(1)) == Some(b'u')
-    {
-        // Four digits, unrolled, and validated with ONE test.
-        //
-        // `NOT_A_HEX_CHAR` is `0x10` and every real value is `0x0..=0xF`, so
-        // bit four is set exactly when a digit is not hex. OR the four
-        // together and that one bit answers for all of them -- where the
-        // byte-at-a-time loop carried a bound, a branch per digit and an
-        // `Option` per digit.
-        //
-        // A byte past the end reads as `0`, which is NUL, which is not a hex
-        // digit -- so an out-of-range escape fails through the same test
-        // rather than needing its own. `end < max` above means it cannot
-        // happen anyway.
-        i = i.saturating_add(2);
-        let n0 = hex_to_int(at(buf, i).unwrap_or(0));
-        let n1 = hex_to_int(at(buf, i.wrapping_add(1)).unwrap_or(0));
-        let n2 = hex_to_int(at(buf, i.wrapping_add(2)).unwrap_or(0));
-        let n3 = hex_to_int(at(buf, i.wrapping_add(3)).unwrap_or(0));
-        if (n0 | n1 | n2 | n3) & NOT_A_HEX_CHAR == 0 {
-            value = (u16::from(n0) << 12)
-                | (u16::from(n1) << 8)
-                | (u16::from(n2) << 4)
-                | u16::from(n3);
-            i = end;
-        }
-    }
-
-    if i == end {
-        *out = value;
-        *start = i;
-        return true;
-    }
-    false
-}
-
-const fn is_high_surrogate(x: u16) -> bool {
-    x >= 0xD800 && x <= 0xDBFF
-}
-
-const fn is_low_surrogate(x: u16) -> bool {
-    x >= 0xDC00 && x <= 0xDFFF
-}
-
-/// `skipHexEscape`: one escape, or a surrogate PAIR.
+/// `skipHexEscape`: one escape, or a surrogate PAIR. Answers `from` when it
+/// is neither.
 ///
 /// A high surrogate must be followed by a low one, and a lone low surrogate is
 /// refused outright. That is stricter than "any four hex digits" and it is
 /// where several `i_` files in JSONTestSuite land.
-fn skip_hex_escape(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    let mut i = *start;
-    let mut value = 0u16;
-    let mut ret = false;
-
-    if skip_one_hex_escape(buf, &mut i, max, &mut value) {
-        if is_high_surrogate(value) {
-            if skip_one_hex_escape(buf, &mut i, max, &mut value) && is_low_surrogate(value) {
-                ret = true;
-            }
-        } else if is_low_surrogate(value) {
-            // A premature low surrogate: refused.
-        } else {
-            ret = true;
-        }
+fn skip_hex_escape(buf: &[u8], from: usize) -> usize {
+    let Some(first) = hex_digits(buf, from) else {
+        return from;
+    };
+    let next = from.wrapping_add(6);
+    if first & 0xF8 != 0xD8 {
+        return next;
     }
-
-    if ret {
-        *start = i;
+    if first < 0xDC
+        && at(buf, next) == Some(b'\\')
+        && at(buf, next.wrapping_add(1)) == Some(b'u')
+        && hex_digits(buf, next).is_some_and(|second| second & 0xFC == 0xDC)
+    {
+        return next.wrapping_add(6);
     }
-    ret
+    from
 }
 
-/// `skipEscape`.
+/// `skipEscape`: past the escape at `from`, whose backslash the caller has
+/// read, or `from` if it is not a legal one.
 ///
-/// Out of line on purpose, and this is where most of it is: the `u` arm's
-/// four hex digits and surrogate pairing needed callee-saved registers that
-/// [`skip_string`] then had to push and pop on every call, escape or no
-/// escape.
-///
-/// It only pays if [`skip_utf8_multibyte`] goes with it -- either one left
-/// inline still claims the registers, so outlining this one alone takes half
-/// as much off `search-ir` and puts nearly three times as much back on
-/// `json-ir`. Keeping the two-byte escapes here and outlining only the rest
-/// is worse than both, for the same reason: the match stays.
+/// Out of line on purpose. The `u` arm's digits and surrogate pairing need
+/// registers, and in line they are claimed in every frame that scans a string,
+/// escape or no escape. It only pays if [`skip_utf8_multibyte`] goes with it.
 #[inline(never)]
-fn skip_escape(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    let mut i = *start;
-    let mut ret = false;
-
-    // `i < max - 1`: an escape needs at least one byte after the backslash.
-    if i < max.saturating_sub(1) && at(buf, i) == Some(b'\\') {
-        match at(buf, i.saturating_add(1)) {
-            Some(b'u') => ret = skip_hex_escape(buf, &mut i, max),
-            Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
-                i = i.saturating_add(2);
-                ret = true;
-            }
-            _ => {}
-        }
+fn skip_escape(buf: &[u8], from: usize) -> usize {
+    match at(buf, from.wrapping_add(1)) {
+        Some(b'u') => skip_hex_escape(buf, from),
+        Some(c) if byte_class(c) & ESCAPE_LETTER != 0 => from.wrapping_add(2),
+        _ => from,
     }
+}
 
-    if ret {
-        *start = i;
-    }
-    ret
+/// Whether a byte ends a run of ordinary string bytes: the closing quote, an
+/// escape, a control character, or the first byte of a multi-byte sequence.
+///
+/// As a signed byte, both the control characters and everything from 0x80 up
+/// are below a space, so one comparison covers the two.
+#[inline(always)]
+const fn ends_run(c: u8) -> bool {
+    (c as i8) < b' ' as i8 || c == b'"' || c == b'\\'
 }
 
 /// `skipString`.
-pub(crate) fn skip_string(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    let mut i = *start;
-    let mut ret = false;
-    // `max` is a promise about the document; the buffer is the promise about
-    // memory. Clamping one to the other says so once, and every read below is
-    // then provably inside the slice -- where before each one carried its own
-    // bounds check. Past the buffer the old loop stopped on a `None` read;
-    // this one stops on the bound, at the same index.
-    let max = max.min(buf.len());
+#[inline(always)]
+pub(crate) fn skip_string(buf: &[u8], start: &mut usize) -> bool {
+    at(buf, *start) == Some(b'"') && string_body(buf, start)
+}
 
-    if i < max && at(buf, i) == Some(b'"') {
-        i = i.saturating_add(1);
-        while i < max {
-            match at(buf, i) {
-                Some(b'"') => {
-                    ret = true;
-                    i = i.saturating_add(1);
-                    break;
-                }
-                Some(b'\\') => {
-                    if !skip_escape(buf, &mut i, max) {
-                        break;
-                    }
-                }
-                // An unescaped control character is not allowed.
-                Some(c) if is_cntrl(c) => break,
-                Some(_) => {
-                    if !skip_utf8(buf, &mut i, max) {
-                        break;
-                    }
-                }
-                None => break,
+/// The body of [`skip_string`], once the caller has read the opening quote.
+///
+/// Ordinary bytes go eight to a bound. The byte that ends a run, and the last
+/// few bytes of the document, take the arms below one at a time. The eight
+/// are written out because the same loop through `position`, or over copied
+/// bytes, measured as giving most of the gain back.
+///
+/// In line on purpose: a call per string costs more than it saves on every
+/// document with short keys.
+#[inline(always)]
+fn string_body(buf: &[u8], start: &mut usize) -> bool {
+    let mut i = start.wrapping_add(1);
+    loop {
+        while let Some([a, b, c, d, e, f, g, h]) = buf.get(i..).and_then(<[u8]>::first_chunk::<8>) {
+            if ends_run(*a) {
+                break;
             }
+            if ends_run(*b) {
+                i = i.wrapping_add(1);
+                break;
+            }
+            if ends_run(*c) {
+                i = i.wrapping_add(2);
+                break;
+            }
+            if ends_run(*d) {
+                i = i.wrapping_add(3);
+                break;
+            }
+            if ends_run(*e) {
+                i = i.wrapping_add(4);
+                break;
+            }
+            if ends_run(*f) {
+                i = i.wrapping_add(5);
+                break;
+            }
+            if ends_run(*g) {
+                i = i.wrapping_add(6);
+                break;
+            }
+            if ends_run(*h) {
+                i = i.wrapping_add(7);
+                break;
+            }
+            i = i.wrapping_add(8);
         }
+        let next = match at(buf, i) {
+            Some(b'"') => {
+                *start = i.wrapping_add(1);
+                return true;
+            }
+            Some(b'\\') => skip_escape(buf, i),
+            // An unescaped control character is not allowed.
+            Some(c) if is_cntrl(c) => return false,
+            // `skipUTF8`: an ASCII byte is its own encoding.
+            Some(c) if is_ascii(c) => i.wrapping_add(1),
+            Some(_) => skip_utf8_multibyte(buf, i),
+            None => return false,
+        };
+        if next == i {
+            return false;
+        }
+        i = next;
     }
-
-    if ret {
-        *start = i;
-    }
-    ret
 }
 
 /// `skipLiteral`.
-fn skip_literal(buf: &[u8], start: &mut usize, max: usize, literal: &[u8]) -> bool {
+fn skip_literal(buf: &[u8], start: &mut usize, literal: &[u8]) -> bool {
     let from = *start;
-    if from >= max || literal.len() > max.saturating_sub(from) {
-        return false;
-    }
     let end = from.saturating_add(literal.len());
     let Some(slice) = buf.get(from..end) else {
         return false;
@@ -485,19 +516,19 @@ const MAX_FACTOR: i32 = MAX_INDEX_VALUE / 10;
 ///
 /// Returns `None` when there were no digits at all (the C's `false`), and
 /// otherwise the accumulated value, which may be -1.
-pub(crate) fn skip_digits_value(buf: &[u8], start: &mut usize, max: usize) -> Option<i32> {
+pub(crate) fn skip_digits_value(buf: &[u8], start: &mut usize) -> Option<i32> {
     let from = *start;
     let mut i = from;
     let mut value: i32 = 0;
 
-    while i < max {
+    while i < buf.len() {
         let Some(c) = at(buf, i) else { break };
         if !is_digit(c) {
             break;
         }
 
         if value > -1 {
-            let n = i32::from(hex_to_int(c));
+            let n = i32::from(c & 0xF);
             value = if value <= MAX_FACTOR {
                 value.saturating_mul(10).saturating_add(n)
             } else {
@@ -515,82 +546,70 @@ pub(crate) fn skip_digits_value(buf: &[u8], start: &mut usize, max: usize) -> Op
     None
 }
 
-/// `skipDigits` with `outValue == NULL`. The C skips only the accumulation,
-/// never the scan, so this is the same walk with the answer thrown away.
-fn skip_digits(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    skip_digits_value(buf, start, max).is_some()
-}
-
-/// `skipDecimals`. Note it advances `start` only when digits FOLLOW the dot,
-/// so `1.` leaves the cursor on the dot and the document fails later.
-fn skip_decimals(buf: &[u8], start: &mut usize, max: usize) {
-    let mut i = *start;
-    if i < max && at(buf, i) == Some(b'.') {
-        i = i.saturating_add(1);
-        if skip_digits(buf, &mut i, max) {
-            *start = i;
-        }
-    }
-}
-
-/// `skipExponent`. Same shape as [`skip_decimals`]: a bare `e` does not
-/// advance, so `1e` fails.
-fn skip_exponent(buf: &[u8], start: &mut usize, max: usize) {
-    let mut i = *start;
-    if i < max && matches!(at(buf, i), Some(b'e' | b'E')) {
-        i = i.saturating_add(1);
-        if i < max && matches!(at(buf, i), Some(b'-' | b'+')) {
-            i = i.saturating_add(1);
-        }
-        if skip_digits(buf, &mut i, max) {
-            *start = i;
-        }
-    }
-}
-
-/// `skipNumber`.
-///
-/// In line on purpose. It reaches the scalar dispatch already knowing the
-/// first byte is `-` or a digit, and out of line it re-read that byte behind
-/// a call and a frame, 90,900 times. `skipDecimals`, `skipExponent` and the
-/// digit walk all fold into it, so the frame it was paying for is the whole
-/// number scanner's.
+/// `skipDigits` with `outValue == NULL`: the end of the digits at `from`, which
+/// is `from` when there are none, and the byte that ended them.
 #[inline(always)]
-fn skip_number(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    // Clamped once: past the buffer every read answers `None`, which fails
-    // the comparison it feeds anyway -- and `skipDecimals` and `skipExponent`
-    // fold into here, so one clamp covers all five of them.
-    let max = max.min(buf.len());
-    let mut i = *start;
-    let mut ret = false;
-
-    if i < max && at(buf, i) == Some(b'-') {
-        i = i.saturating_add(1);
+fn digits_end(buf: &[u8], from: usize) -> (usize, Option<u8>) {
+    let mut rest = buf.get(from..).unwrap_or(&[]);
+    while let [b'0'..=b'9', tail @ ..] = rest {
+        rest = tail;
     }
+    (buf.len().wrapping_sub(rest.len()), rest.first().copied())
+}
 
-    if i < max {
-        // JSON disallows superfluous leading zeroes, so a leading zero is a
-        // whole integer part on its own.
-        if at(buf, i) == Some(b'0') {
-            ret = true;
-            i = i.saturating_add(1);
-        } else {
-            ret = skip_digits(buf, &mut i, max);
+/// `skipNumber`, with `skipDecimals` and `skipExponent` in it.
+///
+/// `first` is the byte at `*start`, a `-` or a digit, which chose this scanner.
+///
+/// JSON disallows superfluous leading zeroes, so a leading zero is a whole
+/// integer part on its own. The dot and the exponent marker are consumed only
+/// when digits FOLLOW them, so `1.` leaves the cursor on the dot, `1e` on the
+/// `e`, and the document fails there.
+///
+/// In line on purpose: out of line it pays a call and a frame for every
+/// number.
+#[inline(always)]
+fn skip_number(buf: &[u8], first: u8, start: &mut usize) -> bool {
+    let mut i = *start;
+    let mut c = Some(first);
+    if first == b'-' {
+        i = i.wrapping_add(1);
+        c = at(buf, i);
+    }
+    i = i.wrapping_add(1);
+    // The byte that ends one part is the byte that names the next.
+    let mut next;
+    match c {
+        Some(b'0') => next = at(buf, i),
+        Some(b'1'..=b'9') => (i, next) = digits_end(buf, i),
+        _ => return false,
+    }
+    if next == Some(b'.') {
+        let digits = i.wrapping_add(1);
+        let (end, after) = digits_end(buf, digits);
+        if end > digits {
+            i = end;
+            next = after;
         }
     }
-
-    if ret {
-        skip_decimals(buf, &mut i, max);
-        skip_exponent(buf, &mut i, max);
-        *start = i;
+    if matches!(next, Some(b'e' | b'E')) {
+        let mut digits = i.wrapping_add(1);
+        if matches!(at(buf, digits), Some(b'-' | b'+')) {
+            digits = digits.wrapping_add(1);
+        }
+        let (end, _) = digits_end(buf, digits);
+        if end > digits {
+            i = end;
+        }
     }
-    ret
+    *start = i;
+    true
 }
 
 /// `skipAnyScalar`, out of line. The callers that want it in line call
 /// [`any_scalar`] instead.
-pub(crate) fn skip_any_scalar(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    any_scalar(buf, start, max)
+pub(crate) fn skip_any_scalar(buf: &[u8], start: &mut usize) -> bool {
+    any_scalar(buf, at(buf, *start), start)
 }
 
 /// The body of [`skip_any_scalar`], for the call sites that want it in line.
@@ -605,11 +624,12 @@ pub(crate) fn skip_any_scalar(buf: &[u8], start: &mut usize, max: usize) -> bool
 ///
 /// Splitting the body from the symbol hands the choice back to each site.
 /// The two below -- the array and object scalar walks, which is the whole of
-/// what `validate` does -- take it in line. `next_value` in the query walk
+/// what `validate` does -- take it in line, and so does `array_search`, whose
+/// elements are mostly scalars. `next_value` in the query walk
 /// keeps the call, and that is where the 3,972,988 was. Both instruments
 /// then win: search-ir -669,013 and json-ir -1,117,915.
 #[inline(always)]
-fn any_scalar(buf: &[u8], start: &mut usize, max: usize) -> bool {
+pub(crate) fn any_scalar(buf: &[u8], first: Option<u8>, start: &mut usize) -> bool {
     // One dispatch on the first byte instead of up to three failed parses.
     // JSON is unambiguous at the first character, so at most one of these can
     // succeed: `skip_string` needs `"`, each literal needs its own initial,
@@ -627,16 +647,15 @@ fn any_scalar(buf: &[u8], start: &mut usize, max: usize) -> bool {
     // on success, so a parse that cannot match leaves nothing behind, and not
     // running it is invisible to everything downstream.
     //
-    // And no `*start >= max` guard: all three refuse that themselves --
-    // `skip_string` tests `i < max`, `skip_literal` opens with `from >= max`,
-    // `skip_number` guards both branches -- so a guard here is a second test
-    // of something already tested.
-    match at(buf, *start) {
-        Some(b'"') => skip_string(buf, start, max),
-        Some(b't') => skip_literal(buf, start, max, b"true"),
-        Some(b'f') => skip_literal(buf, start, max, b"false"),
-        Some(b'n') => skip_literal(buf, start, max, b"null"),
-        Some(b'-' | b'0'..=b'9') => skip_number(buf, start, max),
+    // And no guard on the bound: past the end the read answers `None`.
+    //
+    // `first` is the byte at `*start`, which every caller has just read.
+    match first {
+        Some(b'"') => string_body(buf, start),
+        Some(b't') => skip_literal(buf, start, b"true"),
+        Some(b'f') => skip_literal(buf, start, b"false"),
+        Some(b'n') => skip_literal(buf, start, b"null"),
+        Some(c @ (b'-' | b'0'..=b'9')) => skip_number(buf, c, start),
         _ => false,
     }
 }
@@ -645,18 +664,22 @@ fn any_scalar(buf: &[u8], start: &mut usize, max: usize) -> bool {
 ///
 /// A comma before a closing bracket answers false, which is what makes a
 /// trailing comma illegal.
-pub(crate) fn skip_space_and_comma(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    skip_space(buf, start, max);
-    let mut i = *start;
-    if i < max && at(buf, i) == Some(b',') {
-        i = i.saturating_add(1);
-        skip_space(buf, &mut i, max);
-        if i < max && !at(buf, i).is_some_and(is_close_bracket) {
-            *start = i;
-            return true;
-        }
+#[inline]
+pub(crate) fn skip_space_and_comma(buf: &[u8], start: &mut usize) -> bool {
+    after_comma(buf, start).is_some()
+}
+
+/// [`skip_space_and_comma`], answering with the byte the content starts on.
+#[inline(always)]
+fn after_comma(buf: &[u8], start: &mut usize) -> Option<u8> {
+    // The comma first, then the space that may stand in front of it.
+    if at(buf, *start) != Some(b',') && token(buf, start) != Some(b',') {
+        return None;
     }
-    false
+    let mut i = start.wrapping_add(1);
+    let next = token_or_spaced(buf, &mut i).filter(|c| !is_close_bracket(*c))?;
+    *start = i;
+    Some(next)
 }
 
 /// `skipArrayScalars`.
@@ -667,31 +690,27 @@ pub(crate) fn skip_space_and_comma(buf: &[u8], start: &mut usize, max: usize) ->
 /// that behind a call and a frame. Worth -994,800 on search-ir on its own
 /// and -2,432,600 on json-ir.
 #[inline(always)]
-fn skip_array_scalars(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    // Clamped once: past the buffer every read answers `None`, which
-    // is what the loop below breaks on anyway.
-    let max = max.min(buf.len());
+fn skip_array_scalars(buf: &[u8], first: u8, start: &mut usize) -> bool {
     let mut i = *start;
     let mut ret = true;
+    let mut c = first;
 
-    while i < max {
+    loop {
         // An element that opens a collection is not a scalar, so the scalar
         // attempt could only answer false and leave `i` where it is -- which
         // is the same state this break leaves. `skipCollection`'s stack is
         // what handles it, exactly as it does when the parse fails.
-        if at(buf, i).is_some_and(is_open_bracket) {
+        if is_open_bracket(c) || !any_scalar(buf, Some(c), &mut i) {
             break;
         }
-        if !any_scalar(buf, &mut i, max) {
-            break;
-        }
-        if !skip_space_and_comma(buf, &mut i, max) {
-            // After a scalar there must be either a comma with more content,
-            // or the closing bracket.
-            if i >= max || at(buf, i) != Some(b']') {
-                ret = false;
+        match after_comma(buf, &mut i) {
+            Some(next) => c = next,
+            None => {
+                // After a scalar there must be either a comma with more
+                // content, or the closing bracket.
+                ret = at(buf, i) == Some(b']');
+                break;
             }
-            break;
         }
     }
 
@@ -704,44 +723,38 @@ fn skip_array_scalars(buf: &[u8], start: &mut usize, max: usize) -> bool {
 /// In line on purpose; see [`skip_array_scalars`]. Worth -2,550,612 on
 /// search-ir on its own and -598,770 on json-ir.
 #[inline(always)]
-fn skip_object_scalars(buf: &[u8], start: &mut usize, max: usize) -> bool {
-    // Clamped once: past the buffer every read answers `None`, which
-    // is what the loop below breaks on anyway.
-    let max = max.min(buf.len());
+fn skip_object_scalars(buf: &[u8], first: u8, start: &mut usize) -> bool {
     let mut i = *start;
-    let mut ret = true;
+    let mut c = first;
 
-    while i < max {
-        if !skip_string(buf, &mut i, max) {
-            ret = false;
-            break;
+    loop {
+        if c != b'"' || !string_body(buf, &mut i) {
+            return false;
         }
-        skip_space(buf, &mut i, max);
-        if i < max && at(buf, i) != Some(b':') {
-            ret = false;
-            break;
+        // The colon is nearly always the next byte, so it is asked for before
+        // the space that may stand in front of it.
+        if at(buf, i) != Some(b':') && token_or_spaced(buf, &mut i).is_some_and(|c| c != b':') {
+            return false;
         }
-        i = i.saturating_add(1);
-        skip_space(buf, &mut i, max);
+        i = i.wrapping_add(1);
+        let value = token_or_spaced(buf, &mut i);
 
         // A nested collection: hand back to `skipCollection`.
-        if i < max && at(buf, i).is_some_and(is_open_bracket) {
+        if value.is_some_and(is_open_bracket) {
             *start = i;
-            break;
+            return true;
         }
-        if !any_scalar(buf, &mut i, max) {
-            ret = false;
-            break;
+        if !any_scalar(buf, value, &mut i) {
+            return false;
         }
 
-        let comma = skip_space_and_comma(buf, &mut i, max);
+        let next = after_comma(buf, &mut i);
         *start = i;
-        if !comma {
-            break;
-        }
+        let Some(next) = next else {
+            return true;
+        };
+        c = next;
     }
-
-    ret
 }
 
 /// `skipScalars`.
@@ -756,92 +769,74 @@ fn skip_object_scalars(buf: &[u8], start: &mut usize, max: usize) -> bool {
 /// while taking 1,105,466 off json-ir, and on `skip_collection` it costs
 /// both. Neither is here.
 #[inline(always)]
-fn skip_scalars(buf: &[u8], start: &mut usize, max: usize, mode: u8) -> bool {
-    // Clamped once: the guard below already says `i < max`, and clamping is
-    // what makes that also say the read is inside the buffer. Past the buffer
-    // the old `else` answered true; the clamped guard answers true at the
-    // same index, by the line above it.
-    let max = max.min(buf.len());
-    skip_space(buf, start, max);
-    let i = *start;
-    if i >= max {
+fn skip_scalars(buf: &[u8], start: &mut usize, close: u8) -> bool {
+    let Some(c) = token_or_spaced(buf, start) else {
+        return true;
+    };
+    if c == close {
         return true;
     }
-    let Some(c) = at(buf, i) else { return true };
-
-    if mode == b'[' {
-        if c != b']' {
-            return skip_array_scalars(buf, start, max);
-        }
-    } else if c != b'}' {
-        return skip_object_scalars(buf, start, max);
+    if close == b']' {
+        skip_array_scalars(buf, c, start)
+    } else {
+        skip_object_scalars(buf, c, start)
     }
-    true
 }
 
 /// `skipCollection`: the explicit stack that replaces recursion.
-pub(crate) fn skip_collection(buf: &[u8], start: &mut usize, max: usize) -> Validity {
-    // Clamped once: past the buffer every read answers `None`, which
-    // is what the loop below breaks on anyway.
-    let max = max.min(buf.len());
-    let mut ret = Validity::Partial;
+///
+/// The C stacks OPENERS and asks, at each closing bracket, whether the two
+/// match. This stacks the closing bracket each level is waiting for, with the
+/// innermost one in `close`: `isMatchingBracket_` is then one comparison, and
+/// so is the test for an empty collection. Both pairs are two apart in ASCII
+/// -- `[` `]` are 0x5B 0x5D and `{` `}` are 0x7B 0x7D -- so the closer is the
+/// opener plus two.
+pub(crate) fn skip_collection(buf: &[u8], start: &mut usize) -> Validity {
+    // The closers of the enclosing levels; the innermost is in `close`.
     let mut stack = [0u8; MAX_DEPTH];
-    // `int16_t depth = -1`, as a count so there is no negative index: zero
-    // is the C's -1, and level `d` is count `d + 1`. Carrying it as an
-    // `Option` instead meant testing a discriminant before every use of it.
     let mut depth = 0usize;
+    // Outside every level nothing closes. A NUL in the input does equal this,
+    // and the depth test below refuses it.
+    let mut close = 0u8;
     let mut i = *start;
+    let mut ret = Validity::Partial;
 
-    while i < max {
-        let Some(c) = at(buf, i) else { break };
-        i = i.saturating_add(1);
-
-        match c {
-            b'{' | b'[' => {
-                // The count is the index of the slot about to be filled.
-                let next = depth;
-                if next >= MAX_DEPTH {
-                    ret = Validity::MaxDepthExceeded;
+    while let Some(c) = at(buf, i) {
+        i = i.wrapping_add(1);
+        if c == close {
+            if depth < 2 {
+                ret = if depth == 1 {
+                    Validity::Valid
                 } else {
-                    depth = next.saturating_add(1);
-                    if let Some(slot) = stack.get_mut(next) {
-                        *slot = c;
-                    }
-                    if !skip_scalars(buf, &mut i, max, c) {
-                        ret = Validity::Illegal;
-                    }
-                }
+                    Validity::Illegal
+                };
+                break;
             }
-            b'}' | b']' => {
-                let d = depth.saturating_sub(1);
-                let open = stack.get(d).copied().unwrap_or(0);
-                // The nested case: close one level and carry on.
-                if depth > 1 && d < MAX_DEPTH && is_matching_bracket(open, c) {
-                    let outer = d.saturating_sub(1);
-                    depth = outer.saturating_add(1);
-                    let mode = stack.get(outer).copied().unwrap_or(0);
-                    if skip_space_and_comma(buf, &mut i, max) {
-                        if !skip_scalars(buf, &mut i, max, mode) {
-                            ret = Validity::Illegal;
-                        }
-                    } else if i < max && !at(buf, i).is_some_and(|n| is_matching_bracket(mode, n)) {
-                        // After closing a nested collection with no comma, the
-                        // only legal next byte is the outer collection's own
-                        // close.
-                        ret = Validity::Illegal;
-                    }
-                } else {
-                    ret = if depth == 1 && is_matching_bracket(open, c) {
-                        Validity::Valid
-                    } else {
-                        Validity::Illegal
-                    };
+            depth = depth.wrapping_sub(1);
+            close = stack.get(depth).copied().unwrap_or(0);
+            if !skip_space_and_comma(buf, &mut i) {
+                // After closing a nested collection with no comma, the only
+                // legal next byte is the outer collection's own close.
+                if at(buf, i).is_some_and(|n| n != close) {
+                    ret = Validity::Illegal;
+                    break;
                 }
+                continue;
             }
-            _ => ret = Validity::Illegal,
+        } else if is_open_bracket(c) {
+            let Some(slot) = stack.get_mut(depth) else {
+                ret = Validity::MaxDepthExceeded;
+                break;
+            };
+            *slot = close;
+            depth = depth.wrapping_add(1);
+            close = c.wrapping_add(2);
+        } else {
+            ret = Validity::Illegal;
+            break;
         }
-
-        if ret != Validity::Partial {
+        if !skip_scalars(buf, &mut i, close) {
+            ret = Validity::Illegal;
             break;
         }
     }
@@ -872,21 +867,21 @@ pub fn validate(buf: &[u8]) -> Validity {
     }
 
     let mut i = 0usize;
-    skip_space(buf, &mut i, max);
+    skip_space(buf, &mut i);
 
     // A document that opens a collection cannot be a scalar, so the scalar
     // attempt is one the dispatch could only answer false to. The compiler
     // cannot know that; the grammar does.
     let mut ret = if at(buf, i).is_some_and(is_open_bracket) {
-        skip_collection(buf, &mut i, max)
-    } else if skip_any_scalar(buf, &mut i, max) {
+        skip_collection(buf, &mut i)
+    } else if skip_any_scalar(buf, &mut i) {
         Validity::Valid
     } else {
-        skip_collection(buf, &mut i, max)
+        skip_collection(buf, &mut i)
     };
 
     if ret == Validity::Valid && i < max {
-        skip_space(buf, &mut i, max);
+        skip_space(buf, &mut i);
         if i != max {
             ret = Validity::Illegal;
         }
@@ -906,6 +901,7 @@ pub fn is_valid(buf: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
     use super::*;
 
     /// The table IS the rule, for every byte there is.
@@ -919,10 +915,48 @@ mod tests {
     fn the_hex_table_is_the_rule_for_every_one_of_the_256_bytes() {
         for c in 0..=u8::MAX {
             assert_eq!(
-                hex_to_int(c),
+                byte_class(c) & 0x1F,
                 hex_value(c),
                 "the table and the rule disagree about {c:#04x}"
             );
+        }
+    }
+
+    /// The table's whitespace is the four comparisons, for every byte.
+    #[test]
+    fn the_table_and_the_comparisons_agree_on_whitespace() {
+        let space = (0..=u8::MAX).filter(|c| byte_class(*c) & SPACE != 0);
+        assert!(space.eq(*b"\t\n\r "));
+        assert!((0..=u8::MAX).all(|c| is_space(c) == (byte_class(c) & SPACE != 0)));
+    }
+
+    /// [`space_run`] against the plain reading of `skipSpace`, from every place
+    /// in every string of up to six bytes over whitespace, a control character
+    /// that is not, a NUL, and a token.
+    #[test]
+    fn a_run_of_space_ends_where_a_plain_scan_ends() {
+        const ALPHABET: [u8; 7] = *b" \t\n\r\x0b\0,";
+        for len in 0..=6u32 {
+            for n in 0..7usize.pow(len) {
+                let mut buf = [0u8; 6];
+                let mut rest = n;
+                for b in buf.iter_mut().take(len as usize) {
+                    *b = ALPHABET[rest % 7];
+                    rest /= 7;
+                }
+                let buf = &buf[..len as usize];
+                for from in 0..=buf.len() {
+                    let end = (from..buf.len())
+                        .find(|&i| !is_space(buf[i]))
+                        .unwrap_or(buf.len());
+                    assert_eq!(space_run(buf, from), end, "{buf:?} from {from}");
+                    for skip in [token, token_or_spaced] {
+                        let mut i = from;
+                        assert_eq!(skip(buf, &mut i), buf.get(end).copied(), "{buf:?}");
+                        assert_eq!(i, end, "{buf:?} from {from}");
+                    }
+                }
+            }
         }
     }
 
@@ -932,7 +966,7 @@ mod tests {
     /// thing to get wrong by one.
     #[test]
     fn exactly_twenty_two_bytes_are_hex_digits() {
-        let hex = (0..=u8::MAX).filter(|c| hex_to_int(*c) != NOT_A_HEX_CHAR);
+        let hex = (0..=u8::MAX).filter(|c| byte_class(*c) & 0x1F != NOT_A_HEX_CHAR);
         assert_eq!(hex.count(), 22, "10 digits plus a-f plus A-F");
     }
 
@@ -961,5 +995,34 @@ mod tests {
         // And the same shape WITH four real digits is accepted, so the test
         // above is rejecting the digit and not the surrounding document.
         assert!(is_valid(br#"{"a":"\u0041"}"#.as_slice()));
+    }
+
+    /// Every one of the 65,536 `\uXXXX` escapes, in both cases: legal alone
+    /// exactly when it is not a surrogate.
+    ///
+    /// The table now carries a second fact in its high bit, and a probe that
+    /// let that bit reach the surrogate test refused `\u5b00` with all 318
+    /// corpus files and the query trace still agreeing. This is what sees it.
+    #[test]
+    fn every_escaped_code_unit_is_legal_unless_it_is_a_surrogate() {
+        for unit in 0..=u16::MAX {
+            let mut lower = *b"\"\\u0000\"";
+            let mut upper = lower;
+            for (k, shift) in [12, 8, 4, 0].into_iter().enumerate() {
+                let digit = usize::from(unit >> shift) & 0xF;
+                lower[k + 3] = b"0123456789abcdef"[digit];
+                upper[k + 3] = b"0123456789ABCDEF"[digit];
+            }
+            let legal = !(0xD800..=0xDFFF).contains(&unit);
+            assert_eq!(is_valid(&lower), legal, "\\u{unit:04x}");
+            assert_eq!(is_valid(&upper), legal, "\\u{unit:04X}");
+        }
+    }
+
+    /// The eight two-byte escapes, and no ninth.
+    #[test]
+    fn exactly_eight_letters_follow_a_backslash() {
+        let legal = (0..=u8::MAX).filter(|c| is_valid(&[b'"', b'\\', *c, b'"']));
+        assert!(legal.eq(*b"\"/\\bfnrt"));
     }
 }

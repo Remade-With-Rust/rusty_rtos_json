@@ -19,7 +19,8 @@
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-lib="$here/../../oracle/coreJSON"
+# COREJSON names the checkout when this repo does not sit in the umbrella.
+lib="${COREJSON:-$here/../../oracle/coreJSON}"
 src="$lib/source/core_json.c"
 corpus="$here/test_parsing"
 
@@ -65,8 +66,16 @@ search)
     rm -f "$here/corpus.list"
     echo "wrote $(wc -l < "$here/search.trace") lines to $here/search.trace"
     ;;
+status)
+    # The status differential's C arm: WHY each file is refused, and each prefix.
+    cc -O2 -g -w -I "$lib/source/include" -o "$here/status_driver" "$src" "$here/status_driver.c"
+    ( cd "$corpus" && LC_ALL=C ls *.json ) > "$here/corpus.list"
+    ( cd "$here" && ./status_driver corpus.list ) > "$here/status.trace"
+    rm -f "$here/corpus.list"
+    echo "wrote $(wc -l < "$here/status.trace") lines to $here/status.trace"
+    ;;
 *)
-    echo "usage: run.sh [trace|score|search]" >&2
+    echo "usage: run.sh [trace|score|search|status]" >&2
     exit 2
     ;;
 esac

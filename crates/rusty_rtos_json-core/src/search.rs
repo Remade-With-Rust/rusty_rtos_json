@@ -33,8 +33,8 @@
 //! is exactly where a reimplementation runs off the end.
 
 use crate::validate::{
-    Validity, at, skip_any_scalar, skip_collection, skip_digits_value, skip_space,
-    skip_space_and_comma, skip_string,
+    Validity, any_scalar, at, skip_any_scalar, skip_collection, skip_digits_value, skip_space,
+    skip_space_and_comma, skip_string, token, token_or_spaced,
 };
 
 /// `JSON_QUERY_KEY_SEPARATOR`, the character between the parts of a query.
@@ -143,9 +143,13 @@ pub struct Pair<'a> {
 }
 
 // ---- the walkers ---------------------------------------------------------
+//
+// Cursors wrap rather than saturate. Each one is at most the buffer's length, a
+// string that was scanned is at least its two quotes long, and every read and
+// slice is checked, so a wrap could only end in a refusal.
 
 /// `nextValue`: the next value, scalar or collection, and where it ends.
-fn next_value(buf: &[u8], start: &mut usize, max: usize) -> Option<(usize, usize)> {
+fn next_value(buf: &[u8], start: &mut usize) -> Option<(usize, usize)> {
     let mut i = *start;
     let value_start = i;
 
@@ -169,8 +173,8 @@ fn next_value(buf: &[u8], start: &mut usize, max: usize) -> Option<(usize, usize
     // it does not skip space and has no other way in -- and stops at
     // `Illegal`. `a_collection_must_open_with_a_bracket` pins that.
     let found = match at(buf, i) {
-        Some(b'{' | b'[') => skip_collection(buf, &mut i, max) == Validity::Valid,
-        _ => skip_any_scalar(buf, &mut i, max),
+        Some(b'{' | b'[') => skip_collection(buf, &mut i) == Validity::Valid,
+        _ => skip_any_scalar(buf, &mut i),
     };
 
     if !found {
@@ -181,124 +185,149 @@ fn next_value(buf: &[u8], start: &mut usize, max: usize) -> Option<(usize, usize
     Some((value_start, i.wrapping_sub(value_start)))
 }
 
-/// `nextKeyValuePair`: a `"key" : value` pair, and where it ends.
-///
-/// Returns `(key, key_length, value, value_length)`, with the key index
-/// already moved past its opening quote and the length already shortened by
-/// the two quotes.
-fn next_key_value_pair(
-    buf: &[u8],
-    start: &mut usize,
-    max: usize,
-) -> Option<(usize, usize, usize, usize)> {
-    let mut i = *start;
-    let key_start = i;
-
-    // The cursors and lengths in this walk wrap rather than saturate. Every
-    // one of them is already bounded: a cursor is below `max`, which is at
-    // most the buffer's length; `i - key_start` is at least two once
-    // `skip_string` has consumed a pair of quotes; and the array index stops
-    // itself at `u32::MAX`. The saturation could not fire and cost a
-    // conditional move on every pair of every document.
-    //
-    // The two exceptions are the slice bounds below, and they are marked
-    // where they are: saturation on a range's far end is what proves the
-    // range well ordered, and wrapping it costs the bounds elision.
-    if !skip_string(buf, &mut i, max) {
-        return None;
+/// The colon of a pair, and the space around it.
+#[inline(always)]
+fn skip_colon(buf: &[u8], start: &mut usize) -> bool {
+    // The colon is nearly always the next byte, so it is asked for before the
+    // space that may stand in front of it.
+    if at(buf, *start) != Some(b':') && token(buf, start) != Some(b':') {
+        return false;
     }
-
-    let key = key_start.wrapping_add(1);
-    let key_length = i.wrapping_sub(key_start).wrapping_sub(2);
-
-    // `skip_space` stops on a colon, so when the colon is already here the
-    // scan it replaces was going to be a no-op. One comparison finds that
-    // out; only a key with space after it pays for the scan as well.
-    if !(i < max && at(buf, i) == Some(b':')) {
-        skip_space(buf, &mut i, max);
-
-        if !(i < max && at(buf, i) == Some(b':')) {
-            return None;
-        }
-    }
-
-    i = i.wrapping_add(1);
-    skip_space(buf, &mut i, max);
-
-    let (value, value_length) = next_value(buf, &mut i, max)?;
-
-    *start = i;
-    Some((key, key_length, value, value_length))
+    *start = start.wrapping_add(1);
+    token_or_spaced(buf, start);
+    true
 }
 
-/// Could the key `key` match ANY pair in `hay`? A cheap proof of absence.
+/// Where `key` next stands in quotes at or after `from`: the index of its first
+/// byte, or `None` when no key from there on can match.
 ///
-/// `object_search` matches a key by comparing RAW bytes -- it never unescapes
-/// one -- and the slice it compares is the content between a pair of quotes.
-/// So a matching key means the bytes `"key"`, quotes included, appear
-/// contiguously in the buffer. The converse is what this exploits: **if they
-/// do not appear, no key can match**, and the walk can only answer
-/// `NotFound::Missing`.
+/// [`object_search`] matches a key by its RAW bytes -- it never unescapes one --
+/// and those bytes stand between a pair of quotes. So a matching key means the
+/// bytes `"key"`, quotes included, are in the buffer. Two things follow, and
+/// both are PROOFS rather than predictions, so neither can change an answer:
 ///
-/// That makes this a PROOF, not a prediction. It cannot change an answer, only
-/// reach the same one sooner, which is what lets it be on by default in a
-/// crate whose whole claim is byte-identity with coreJSON.
+/// * where they do not appear, no key matches and the walk can only answer
+///   `NotFound::Missing`;
+/// * a key in front of the first place they appear is not the one, whatever its
+///   length, so the walk compares an index instead of the bytes.
 ///
-/// It is anchored on the opening quote rather than on the key's first byte,
-/// because the quote is what makes the argument above sound; the slice
-/// comparison then rejects almost every candidate on its first byte anyway.
+/// # It reads one byte in every few
 ///
-/// # Anchored on the key's first byte, not on the quote
+/// This is Horspool's search. It looks at the byte where the closing quote
+/// would be; a byte that is nowhere in `"key"` rules out every place the key
+/// could start up to there, and any other moves it on to line up with its last
+/// place in the key. The low five bits stand for the byte, which can only make
+/// a step shorter, and only the last [`KEY_TAIL`] bytes of a key are entered,
+/// so a long key is cheap to enter.
 ///
-/// The first cut walked `hay.windows(need)` and compared each window. It was
-/// correct and it cost 41% of what the gate had just saved: a `windows`
-/// iterator builds a slice per position, and the slice equality fell out to a
-/// `memcmp` CALL at every one of them. In JSON a quote is one of the most
-/// common bytes there is, so anchoring on it rejects almost nothing before
-/// paying for the compare.
-///
-/// A key's first byte is a letter far more often than not, so anchoring there
-/// rejects nearly every position on a single comparison, and the quote either
-/// side is then checked on the two bytes that bracket a hit.
-#[inline]
-fn key_bytes_present(hay: &[u8], key: &[u8]) -> bool {
-    // An empty key part cannot reach here -- `skip_query_part` answers `None`
-    // and the caller has already returned `BadQuery` -- but proving nothing is
-    // the safe answer rather than a panic if it ever does.
-    let Some(&first) = key.first() else {
-        return true;
-    };
-    let klen = key.len();
+/// A key of one or two bytes makes steps too short to pay for the table:
+/// [`near_key`] looks for those.
+#[inline(never)]
+fn next_key(hay: &[u8], from: usize, key: &[u8]) -> Option<usize> {
+    const SLOTS: usize = 32;
+    const SLOT: u8 = 31;
+    /// More than this is not worth entering, and it keeps a step in a byte.
+    const KEY_TAIL: usize = 8;
 
-    // The key's own first byte sits one past an opening quote and `klen` bytes
-    // before a closing one, so it can start no earlier than 1 and no later
-    // than `len - klen - 1`. `checked_sub` answering `None` means the buffer
-    // is too short to hold the pattern at all, which is absence.
-    let Some(limit) = hay.len().checked_sub(klen.saturating_add(1)) else {
-        return false;
+    // The last pair of an object leaves no room for another key, and an object
+    // of one pair is common. It is not worth entering the key to find that out.
+    if from.wrapping_add(1).wrapping_add(key.len()) >= hay.len() {
+        return None;
+    }
+    if key.len() < 3 {
+        return near_key(hay, from, key);
+    }
+    let tail = key.get(key.len().saturating_sub(KEY_TAIL)..)?;
+    // From the closing quote back to the last byte of the key is one, to the
+    // first byte of the tail `whole`, and to the opening quote one more. That
+    // last one only stands there when the tail is the whole key.
+    let whole = tail.len() as u8;
+    let quote = whole.wrapping_add(1);
+    let mut steps = [quote.wrapping_add(u8::from(tail.len() == key.len())); SLOTS];
+    // `SLOT` keeps every index below `SLOTS`.
+    #[allow(clippy::indexing_slicing)]
+    let slot = |steps: &mut [u8; SLOTS], c: u8, step: u8| {
+        core::mem::replace(&mut steps[usize::from(c & SLOT)], step)
     };
+    let mut step = whole;
+    for &c in tail {
+        slot(&mut steps, c, step);
+        step = step.wrapping_sub(1);
+    }
+    // Zero marks the byte that may be the closing quote.
+    let onward = slot(&mut steps, b'"', 0).min(quote);
 
-    // ONE pass, one iterator. The first cut re-sliced `hay` and built a fresh
-    // `position` iterator after every candidate, which put 34.8% of the
-    // remaining total into `slice/iter` and `ptr/non_null` -- iterator setup,
-    // not scanning. A common first byte made that happen often.
-    //
-    // `i` indexes a window starting at 1, so the key would start at `i + 1`
-    // and `i` is itself the byte that has to be the opening quote.
-    let Some(window) = hay.get(1..=limit) else {
-        return false;
-    };
-    window.iter().enumerate().any(|(i, &b)| {
-        // The arithmetic wraps rather than saturates, and cannot: `i` is below
-        // `window.len()`, which is `limit`, and `limit + klen` is `len - 1` by
-        // the `checked_sub` above. Saturating here would cost a conditional
-        // move on every byte of every document to protect a case the bounds
-        // already exclude -- the rule the rest of this file follows.
-        b == first
-            && hay.get(i) == Some(&b'"')
-            && hay.get(i.wrapping_add(1).wrapping_add(klen)) == Some(&b'"')
-            && hay.get(i.wrapping_add(1)..i.wrapping_add(1).wrapping_add(klen)) == Some(key)
-    })
+    let mut end = from.wrapping_add(1).wrapping_add(key.len());
+    loop {
+        #[allow(clippy::indexing_slicing)]
+        let step = steps[usize::from(at(hay, end)? & SLOT)];
+        end = end.wrapping_add(usize::from(step));
+        if step == 0 {
+            let start = end.wrapping_sub(key.len());
+            if at(hay, end) == Some(b'"')
+                && at(hay, start.wrapping_sub(1)) == Some(b'"')
+                && hay
+                    .get(start..end)
+                    .is_some_and(|found| found.iter().eq(key))
+            {
+                return Some(start);
+            }
+            end = end.wrapping_add(usize::from(onward));
+        }
+    }
+}
+
+/// [`next_key`] without a table: every byte is asked whether it is the first one
+/// of the key with a quote in front of it, eight to a bound.
+///
+/// The two are asked together, because each stop costs more than several bytes
+/// read, and the first byte of a key alone can be common in the document: a
+/// letter in a sentence, a digit in a digest, or a value made of nothing else.
+#[inline(never)]
+fn near_key(hay: &[u8], from: usize, key: &[u8]) -> Option<usize> {
+    let first = *key.first()?;
+    // The index of the opening quote.
+    let mut i = from;
+    loop {
+        let rest = hay.get(i..)?;
+        if let Some([a, b, c, d, e, f, g, h, j]) = rest.first_chunk::<9>() {
+            if *b == first && *a == b'"' {
+            } else if *c == first && *b == b'"' {
+                i = i.wrapping_add(1);
+            } else if *d == first && *c == b'"' {
+                i = i.wrapping_add(2);
+            } else if *e == first && *d == b'"' {
+                i = i.wrapping_add(3);
+            } else if *f == first && *e == b'"' {
+                i = i.wrapping_add(4);
+            } else if *g == first && *f == b'"' {
+                i = i.wrapping_add(5);
+            } else if *h == first && *g == b'"' {
+                i = i.wrapping_add(6);
+            } else if *j == first && *h == b'"' {
+                i = i.wrapping_add(7);
+            } else {
+                i = i.wrapping_add(8);
+                continue;
+            }
+        } else {
+            let [a, b] = rest.first_chunk::<2>()?;
+            if !(*b == first && *a == b'"') {
+                i = i.wrapping_add(1);
+                continue;
+            }
+        }
+        let start = i.wrapping_add(1);
+        let end = start.wrapping_add(key.len());
+        if at(hay, end)? == b'"'
+            && hay
+                .get(start..end)
+                .is_some_and(|found| found.iter().eq(key))
+        {
+            return Some(start);
+        }
+        i = start;
+    }
 }
 
 /// `objectSearch`: the value for a key, by walking the pairs in order.
@@ -306,92 +335,107 @@ fn key_bytes_present(hay: &[u8], key: &[u8]) -> bool {
 /// The first match wins, so a document with duplicate keys answers with the
 /// earlier one. That is the C's behaviour and it is worth knowing, because
 /// ECMA-404 does not say which should win.
-fn object_search(buf: &[u8], max: usize, query: &[u8]) -> Option<(usize, usize)> {
+///
+/// A key is settled before its value is read. The first one is compared, and
+/// from then on [`next_key`] says where the match can be, so an object that
+/// does not hold the key is left without walking its values.
+fn object_search(buf: &[u8], query: &[u8]) -> Option<(usize, usize)> {
     let mut i = 0usize;
+    if token(buf, &mut i) != Some(b'{') {
+        return None;
+    }
+    i = i.wrapping_add(1);
+    skip_space(buf, &mut i);
 
-    // `skip_space` stops on a bracket, so when the bracket is already
-    // here the scan it replaces was a no-op. See `next_key_value_pair`.
-    if !(i < max && at(buf, i) == Some(b'{')) {
-        skip_space(buf, &mut i, max);
-
-        if !(i < max && at(buf, i) == Some(b'{')) {
+    // No key before this one can match. Nothing is known at the start, and a
+    // key never starts at zero, because its quote does not.
+    let mut next = 0usize;
+    loop {
+        let key = i.wrapping_add(1);
+        if !skip_string(buf, &mut i) {
+            return None;
+        }
+        let end = i.wrapping_sub(1);
+        if key > next {
+            // Compared in line: most keys differ in the first byte, and a call
+            // to `memcmp` costs more than that.
+            let same = buf
+                .get(key..end)
+                .is_some_and(|k| k.len() == query.len() && k.iter().eq(query));
+            next = if same {
+                key
+            } else {
+                // Between this key's closing quote and the next key's opening
+                // one stand a colon, a value and a comma: three bytes or more.
+                next_key(buf, end.wrapping_add(4), query)?
+            };
+        }
+        if !skip_colon(buf, &mut i) {
+            return None;
+        }
+        let found = next_value(buf, &mut i)?;
+        // The length is still asked: a query with a quote or a backslash in it
+        // can stand in quotes where the string has a different end.
+        if key == next && end.wrapping_sub(key) == query.len() {
+            return Some(found);
+        }
+        if !skip_space_and_comma(buf, &mut i) {
             return None;
         }
     }
-
-    i = i.wrapping_add(1);
-    skip_space(buf, &mut i, max);
-
-    while i < max {
-        let Some((key, key_length, value, value_length)) = next_key_value_pair(buf, &mut i, max)
-        else {
-            break;
-        };
-
-        // Saturating, unlike the cursors: this closes a range, and it is
-        // what proves `key..key + key_length` well ordered.
-        if query.len() == key_length && buf.get(key..key.saturating_add(key_length)) == Some(query)
-        {
-            return Some((value, value_length));
-        }
-
-        if !skip_space_and_comma(buf, &mut i, max) {
-            break;
-        }
-    }
-
-    None
 }
 
 /// `arraySearch`: the value at an index, by counting values in order.
-fn array_search(buf: &[u8], max: usize, query_index: u32) -> Option<(usize, usize)> {
+///
+/// The elements in front of it are mostly small scalars, and each one used to
+/// cost a call and its frame. They are scanned in line here.
+fn array_search(buf: &[u8], query_index: u32) -> Option<(usize, usize)> {
     let mut i = 0usize;
+    if token(buf, &mut i) != Some(b'[') {
+        return None;
+    }
+    i = i.wrapping_add(1);
+    let mut first = token(buf, &mut i);
 
-    // `skip_space` stops on a bracket, so when the bracket is already
-    // here the scan it replaces was a no-op. See `next_key_value_pair`.
-    if !(i < max && at(buf, i) == Some(b'[')) {
-        skip_space(buf, &mut i, max);
-
-        if !(i < max && at(buf, i) == Some(b'[')) {
+    // Counted down, so there is no index to overflow: the C stops at
+    // `UINT32_MAX` elements, and an index is never above `MAX_INDEX_VALUE`.
+    let mut left = query_index;
+    loop {
+        let start = i;
+        let found = match first {
+            Some(b'{' | b'[') => {
+                // Lent a cursor of its own: one that a call can reach stays in
+                // memory for the whole walk, and most elements are scalars.
+                let mut end = i;
+                let valid = skip_collection(buf, &mut end) == Validity::Valid;
+                i = end;
+                valid
+            }
+            _ => any_scalar(buf, first, &mut i),
+        };
+        if !found {
             return None;
         }
-    }
-
-    i = i.wrapping_add(1);
-    skip_space(buf, &mut i, max);
-
-    let mut current: u32 = 0;
-
-    while i < max {
-        let Some((value, value_length)) = next_value(buf, &mut i, max) else {
-            break;
-        };
-
-        if current == query_index {
-            return Some((value, value_length));
+        if left == 0 {
+            return Some((start, i.wrapping_sub(start)));
         }
-
-        // The `u32::MAX` half of this is the C's overflow guard, and it is
-        // why the loop stops rather than wrapping to index zero.
-        if !skip_space_and_comma(buf, &mut i, max) || current == u32::MAX {
-            break;
+        if !skip_space_and_comma(buf, &mut i) {
+            return None;
         }
-
-        current = current.wrapping_add(1);
+        left = left.wrapping_sub(1);
+        first = at(buf, i);
     }
-
-    None
 }
 
 /// `skipQueryPart`: everything up to the next separator or `[`.
 ///
 /// Returns the part's length, or `None` if it would be empty — which is how
 /// `.a` and `a..b` are refused.
-fn skip_query_part(query: &[u8], start: &mut usize, max: usize) -> Option<usize> {
+fn skip_query_part(query: &[u8], start: &mut usize) -> Option<usize> {
     let from = *start;
     let mut i = from;
 
-    while i < max {
+    while i < query.len() {
         match at(query, i) {
             Some(c) if c != QUERY_KEY_SEPARATOR && c != b'[' => i = i.wrapping_add(1),
             _ => break,
@@ -430,9 +474,9 @@ fn multi_search(buf: &[u8], query: &[u8]) -> Result<(usize, usize), NotFound> {
         let found = if at(query, i) == Some(b'[') {
             i = i.wrapping_add(1);
 
-            let query_index = skip_digits_value(query, &mut i, query_length).unwrap_or(-1);
+            let query_index = skip_digits_value(query, &mut i).unwrap_or(-1);
 
-            if query_index < 0 || i >= query_length || at(query, i) != Some(b']') {
+            if query_index < 0 || at(query, i) != Some(b']') {
                 return Err(NotFound::BadQuery);
             }
 
@@ -440,11 +484,11 @@ fn multi_search(buf: &[u8], query: &[u8]) -> Result<(usize, usize), NotFound> {
 
             // `query_index` is non-negative and at most MAX_INDEX_VALUE, so
             // this conversion cannot lose anything.
-            array_search(sub, length, query_index.unsigned_abs())
+            array_search(sub, query_index.unsigned_abs())
         } else {
             let query_start = i;
 
-            let Some(key_length) = skip_query_part(query, &mut i, query_length) else {
+            let Some(key_length) = skip_query_part(query, &mut i) else {
                 return Err(NotFound::BadQuery);
             };
 
@@ -460,21 +504,7 @@ fn multi_search(buf: &[u8], query: &[u8]) -> Result<(usize, usize), NotFound> {
                 return Err(NotFound::BadQuery);
             };
 
-            // THE SKIP GATE, and its position is load-bearing in two ways.
-            //
-            // It is after both `BadQuery` checks above, because a malformed
-            // query must answer `BadQuery` and not `Missing`; moving it one
-            // line earlier changes the answer for `""` and `a..b`.
-            //
-            // And it is inside the loop rather than once at the top, so it
-            // applies at every depth: each part searches the sub-buffer the
-            // last one found, which is a sub-slice of the whole, so absence
-            // there is proof for that part too.
-            if key_bytes_present(sub, key) {
-                object_search(sub, length, key)
-            } else {
-                None
-            }
+            object_search(sub, key)
         };
 
         let Some((value, value_length)) = found else {
@@ -484,7 +514,7 @@ fn multi_search(buf: &[u8], query: &[u8]) -> Result<(usize, usize), NotFound> {
         start = start.wrapping_add(value);
         length = value_length;
 
-        if i < query_length && at(query, i) == Some(QUERY_KEY_SEPARATOR) {
+        if at(query, i) == Some(QUERY_KEY_SEPARATOR) {
             i = i.wrapping_add(1);
         }
     }
@@ -575,64 +605,71 @@ pub fn iterate<'a>(
         return Err(Stopped::BadCursor);
     }
 
-    skip_space(buf, start, max);
+    let opener = token(buf, start);
 
     if *next <= *start {
         *next = start.saturating_add(1);
-        skip_space(buf, next, max);
+        skip_space(buf, next);
     }
 
-    // `skipSpace` above can push `start` to the end, which is why this is
-    // checked again rather than relying on the guard at the top.
-    let Some(opener) = at(buf, *start) else {
-        return Err(Stopped::Exhausted);
+    // The caller's cursor moves only when there is a pair to hand back.
+    let mut i = *next;
+    let (key, key_offset) = match opener {
+        Some(b'[') => (None, 0),
+        // `nextKeyValuePair`, up to the value.
+        Some(b'{') => {
+            let key = i.wrapping_add(1);
+            if !skip_string(buf, &mut i) {
+                return Err(Stopped::Exhausted);
+            }
+            let text = buf.get(key..i.wrapping_sub(1));
+            if !skip_colon(buf, &mut i) {
+                return Err(Stopped::Exhausted);
+            }
+            (text, key)
+        }
+        Some(_) => return Err(Stopped::NotACollection),
+        // The space in front pushed `start` to the end.
+        None => return Err(Stopped::Exhausted),
     };
 
-    let (key, key_length, value, value_length) = match opener {
-        b'[' => {
-            let Some((value, value_length)) = next_value(buf, next, max) else {
-                return Err(Stopped::Exhausted);
-            };
-            (0usize, 0usize, value, value_length)
-        }
-        b'{' => {
-            let Some(found) = next_key_value_pair(buf, next, max) else {
-                return Err(Stopped::Exhausted);
-            };
-            found
-        }
-        _ => return Err(Stopped::NotACollection),
-    };
-
-    let _ = skip_space_and_comma(buf, next, max);
-
+    let value = i;
     let Some(first) = at(buf, value) else {
         return Err(Stopped::Exhausted);
     };
+    // As in `array_search`: a scalar in line, and a lent cursor for the rest.
+    let found = match first {
+        b'{' | b'[' => {
+            let mut end = i;
+            let valid = skip_collection(buf, &mut end) == Validity::Valid;
+            i = end;
+            valid
+        }
+        _ => any_scalar(buf, Some(first), &mut i),
+    };
+    if !found {
+        return Err(Stopped::Exhausted);
+    }
 
     let kind = kind_of(first);
-    let (offset, value_length) = if kind == Kind::String {
-        (value.saturating_add(1), value_length.saturating_sub(2))
+    let (offset, end) = if kind == Kind::String {
+        // The quotes. A string that was scanned has both.
+        (value.wrapping_add(1), i.wrapping_sub(1))
     } else {
-        (value, value_length)
+        (value, i)
     };
-
-    let Some(value_slice) = buf.get(offset..).and_then(|rest| rest.get(..value_length)) else {
+    let Some(slice) = buf.get(offset..end) else {
         return Err(Stopped::Exhausted);
     };
 
-    // Zero means "no key", which is the C's NULL. See `Pair::key`.
-    let key_slice = if key == 0 {
-        None
-    } else {
-        buf.get(key..).and_then(|rest| rest.get(..key_length))
-    };
+    let _ = skip_space_and_comma(buf, &mut i);
+    *next = i;
 
     Ok(Pair {
-        key: key_slice,
-        key_offset: if key_slice.is_some() { key } else { 0 },
+        key,
+        key_offset,
         offset,
-        value: value_slice,
+        value: slice,
         kind,
     })
 }
@@ -730,7 +767,7 @@ mod tests {
                 };
 
                 let mut at = 0usize;
-                if skip_collection(input, &mut at, length) == Validity::Valid {
+                if skip_collection(input, &mut at) == Validity::Valid {
                     assert!(
                         first == b'{' || first == b'[',
                         "a collection was valid opening with {first:#04x}"
@@ -776,13 +813,11 @@ mod tests {
         ];
 
         for input in INPUTS {
-            let max = input.len();
-
             let mut scalar_at = 0usize;
-            let scalar = skip_any_scalar(input, &mut scalar_at, max);
+            let scalar = skip_any_scalar(input, &mut scalar_at);
 
             let mut collection_at = 0usize;
-            let collection = skip_collection(input, &mut collection_at, max) == Validity::Valid;
+            let collection = skip_collection(input, &mut collection_at) == Validity::Valid;
 
             assert!(
                 !(scalar && collection),
@@ -802,5 +837,129 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// [`next_key`] against the plain reading of its contract, over an alphabet
+    /// whose bytes share their low five bits with the quote.
+    ///
+    /// Buffers up to 120 bytes and keys of one to twelve, so both searches answer.
+    #[test]
+    fn the_key_search_agrees_with_a_plain_scan() {
+        const ALPHABET: [u8; 6] = [b'"', b'"', b'b', b'B', 0x02, b'a'];
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut draw = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % n
+        };
+        let mut found = 0u32;
+        for round in 0..200_000usize {
+            let mut hay = [b'a'; 120];
+            for b in &mut hay {
+                *b = ALPHABET.get(draw(6)).copied().unwrap_or(b'a');
+            }
+            let hay = hay.get(..draw(121)).unwrap_or(&[]);
+            let mut key = [0u8; 12];
+            for b in &mut key {
+                *b = ALPHABET.get(draw(6)).copied().unwrap_or(b'a');
+            }
+            let klen = 1 + round % 12;
+            // Half of the keys are cut from the buffer, or long ones never hit.
+            let cut = draw(121);
+            let key = match hay.get(cut..cut + klen) {
+                Some(cut) if round & 16 == 0 => cut,
+                _ => key.get(..klen).unwrap_or(&[]),
+            };
+            let from = draw(6);
+            let plain = (from + 1..hay.len()).find(|&i| {
+                hay.get(i - 1) == Some(&b'"')
+                    && hay.get(i + klen) == Some(&b'"')
+                    && hay.get(i..i + klen) == Some(key)
+            });
+            assert_eq!(next_key(hay, from, key), plain, "{hay:?} {from} {key:?}");
+            found += u32::from(plain.is_some());
+        }
+        assert!(found > 1_000, "only {found} keys were ever there");
+    }
+
+    /// `objectSearch` as the C has it: every key compared, nothing looked for.
+    fn plain_object_search(buf: &[u8], query: &[u8]) -> Option<(usize, usize)> {
+        let mut i = 0usize;
+        if token(buf, &mut i) != Some(b'{') {
+            return None;
+        }
+        i = i.wrapping_add(1);
+        skip_space(buf, &mut i);
+        loop {
+            let key = i.wrapping_add(1);
+            if !skip_string(buf, &mut i) {
+                return None;
+            }
+            let same = buf.get(key..i.wrapping_sub(1)) == Some(query);
+            if !skip_colon(buf, &mut i) {
+                return None;
+            }
+            let found = next_value(buf, &mut i)?;
+            if same {
+                return Some(found);
+            }
+            if !skip_space_and_comma(buf, &mut i) {
+                return None;
+            }
+        }
+    }
+
+    /// What is ruled out early was never there: small objects put together from
+    /// pieces, most of them broken somewhere, answer as the plain walk does.
+    #[test]
+    fn a_search_that_skips_ahead_agrees_with_the_plain_walk() {
+        const PIECES: [&[u8]; 16] = [
+            b"\"a\":",
+            b"\"a\":",
+            b"\"b\":",
+            b"\"bb\":",
+            b"\"abab\":",
+            b"1",
+            b"\"a\"",
+            b"\"\"",
+            b"\"b\"",
+            b"{\"a\":2}",
+            b"[\"b\"]",
+            b",",
+            b",",
+            b",",
+            b" ",
+            b"}",
+        ];
+        const KEYS: [&[u8]; 7] = [b"a", b"b", b"bb", b"abab", b"c", b"\"", b":"];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut draw = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % n
+        };
+        let mut found = 0u32;
+        for round in 0..200_000usize {
+            let mut doc = vec![b'{'];
+            for k in 0..draw(24) {
+                // Half are in the order that is legal, up to the odd piece.
+                let piece = match (round & 1, k % 3) {
+                    (0, _) => draw(16),
+                    _ if draw(24) == 0 => draw(16),
+                    (_, 0) => draw(5),
+                    (_, 1) => 5 + draw(6),
+                    _ => 11,
+                };
+                doc.extend_from_slice(PIECES.get(piece).copied().unwrap_or(b""));
+            }
+            for key in KEYS {
+                let plain = plain_object_search(&doc, key);
+                assert_eq!(object_search(&doc, key), plain, "{doc:?} {key:?}");
+                found += u32::from(plain.is_some());
+            }
+        }
+        assert!(found > 50_000, "only {found} keys were ever there");
     }
 }

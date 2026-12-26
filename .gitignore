@@ -16,4 +16,7 @@ oracle/probe.pdb
 oracle/search_driver
 oracle/search_driver.exe
 oracle/search_driver.pdb
+oracle/status_driver
+oracle/status_driver.exe
+oracle/status_driver.pdb
 oracle/corpus.list
