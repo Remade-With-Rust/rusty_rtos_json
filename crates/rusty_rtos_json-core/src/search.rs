@@ -220,23 +220,21 @@ fn skip_colon(buf: &[u8], start: &mut usize) -> bool {
 /// a step shorter, and only the last [`KEY_TAIL`] bytes of a key are entered,
 /// so a long key is cheap to enter.
 ///
-/// A key of one or two bytes makes steps too short to pay for the table, and so
-/// does a small object: [`near_key`] looks there.
+/// A key of one or two bytes makes steps too short to pay for the table:
+/// [`near_key`] looks for those.
 #[inline(never)]
 fn next_key(hay: &[u8], from: usize, key: &[u8]) -> Option<usize> {
     const SLOTS: usize = 32;
     const SLOT: u8 = 31;
     /// More than this is not worth entering, and it keeps a step in a byte.
     const KEY_TAIL: usize = 8;
-    /// With less than this to read, the table costs more than it steps over.
-    const NEAR: usize = 64;
 
     // The last pair of an object leaves no room for another key, and an object
     // of one pair is common. It is not worth entering the key to find that out.
     if from.wrapping_add(1).wrapping_add(key.len()) >= hay.len() {
         return None;
     }
-    if hay.len().wrapping_sub(from) < NEAR || key.len() < 3 {
+    if key.len() < 3 {
         return near_key(hay, from, key);
     }
     let tail = key.get(key.len().saturating_sub(KEY_TAIL)..)?;
@@ -280,55 +278,55 @@ fn next_key(hay: &[u8], from: usize, key: &[u8]) -> Option<usize> {
 }
 
 /// [`next_key`] without a table: every byte is asked whether it is the first one
-/// of the key, eight to a bound.
+/// of the key with a quote in front of it, eight to a bound.
+///
+/// The two are asked together, because each stop costs more than several bytes
+/// read, and the first byte of a key alone can be common in the document: a
+/// letter in a sentence, a digit in a digest, or a value made of nothing else.
 #[inline(never)]
 fn near_key(hay: &[u8], from: usize, key: &[u8]) -> Option<usize> {
     let first = *key.first()?;
-    let mut i = from.wrapping_add(1);
+    // The index of the opening quote.
+    let mut i = from;
     loop {
-        while let Some([a, b, c, d, e, f, g, h]) = hay.get(i..).and_then(<[u8]>::first_chunk::<8>) {
-            if *a == first {
-                break;
-            }
-            if *b == first {
+        let rest = hay.get(i..)?;
+        if let Some([a, b, c, d, e, f, g, h, j]) = rest.first_chunk::<9>() {
+            if *b == first && *a == b'"' {
+            } else if *c == first && *b == b'"' {
                 i = i.wrapping_add(1);
-                break;
-            }
-            if *c == first {
+            } else if *d == first && *c == b'"' {
                 i = i.wrapping_add(2);
-                break;
-            }
-            if *d == first {
+            } else if *e == first && *d == b'"' {
                 i = i.wrapping_add(3);
-                break;
-            }
-            if *e == first {
+            } else if *f == first && *e == b'"' {
                 i = i.wrapping_add(4);
-                break;
-            }
-            if *f == first {
+            } else if *g == first && *f == b'"' {
                 i = i.wrapping_add(5);
-                break;
-            }
-            if *g == first {
+            } else if *h == first && *g == b'"' {
                 i = i.wrapping_add(6);
-                break;
-            }
-            if *h == first {
+            } else if *j == first && *h == b'"' {
                 i = i.wrapping_add(7);
-                break;
+            } else {
+                i = i.wrapping_add(8);
+                continue;
             }
-            i = i.wrapping_add(8);
+        } else {
+            let [a, b] = rest.first_chunk::<2>()?;
+            if !(*b == first && *a == b'"') {
+                i = i.wrapping_add(1);
+                continue;
+            }
         }
-        let end = i.wrapping_add(key.len());
-        if at(hay, i)? == first
-            && at(hay, i.wrapping_sub(1)) == Some(b'"')
-            && at(hay, end) == Some(b'"')
-            && hay.get(i..end).is_some_and(|found| found.iter().eq(key))
+        let start = i.wrapping_add(1);
+        let end = start.wrapping_add(key.len());
+        if at(hay, end)? == b'"'
+            && hay
+                .get(start..end)
+                .is_some_and(|found| found.iter().eq(key))
         {
-            return Some(i);
+            return Some(start);
         }
-        i = i.wrapping_add(1);
+        i = start;
     }
 }
 
