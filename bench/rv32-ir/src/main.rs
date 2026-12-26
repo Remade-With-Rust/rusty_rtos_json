@@ -1,6 +1,6 @@
 //! rv32imac instruction rows for `rusty_rtos_json-core`.
 //!
-//! Twenty-nine rows, each one shape of document or query, so a change that helps one
+//! Thirty-five rows, each one shape of document or query, so a change that helps one
 //! shape and costs another shows both. Every row folds EVERY observable of
 //! every answer (status, offsets, lengths, kind) into its anchor, and every
 //! document and query goes in through `black_box`.
@@ -9,8 +9,10 @@
 //!   deep nesting, and refusals. `v_spaced`, `v_tabs` and `v_python` are the
 //!   short runs of space that `v_pretty`, all wide indentation, does not have.
 //! * `q_*`  `search`: hits, misses, long keys, deep paths, array indices and
-//!   malformed queries. The last six are small objects, where what a search
-//!   sets up before it starts is most of its cost.
+//!   malformed queries. `q_empty` to `q_python` are small objects, where what a
+//!   search sets up before it starts is most of its cost. `q_hex` to `q_run`
+//!   ask for keys whose first byte is common in the document, the last two in
+//!   a value made to be nothing else.
 //! * `i_*`  `iterate` driven until it refuses.
 #![no_std]
 #![no_main]
@@ -102,6 +104,31 @@ const QUOTES: &[u8] = br#"{"a":"","b":"","c":"","d":"","e":"","f":"","g":"","h":
 const QUOTESQ: &[&[u8]] = &[b"z", b"b\"", b"\x02"];
 /// The key asked for is no key, and stands as a value six times.
 const VALUES: &[u8] = br#"{"mode":"auto","fan":"auto","heat":"auto","cool":"auto","swing":"auto","led":"auto","x":1}"#;
+
+/// A digest whose digits are the first byte of the keys asked for.
+const HEX: &[u8] = br#"{"sha":"a3f5aabbaa91e0aa7caa10ffaa22aa3399aa11","at":7,"api":2}"#;
+/// A sentence, and keys that start with its commonest letter.
+const PROSE: &[u8] = br#"{"id":17,"message":"The device entered sleep mode before the event queue were emptied","level":"error","e":3}"#;
+const TILT: &[u8] = br#"{"temp":21.5,"tilt":0,"text":"test the tilt","ttl":30}"#;
+const SENSOR: &[u8] = br#"{"sensor":"s1","samples":5,"scale":"si","state":"ss","status":"ok","seq":9}"#;
+/// Forty-five times the first byte of both keys, then three hundred times.
+const FILL: &[u8] = br#"{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","n":1}"#;
+const RUN: &[u8] = &run();
+const fn run() -> [u8; 314] {
+    let (head, tail) = (br#"{"k":""#, br#"","y":1}"#);
+    let mut doc = [b'z'; 314];
+    let mut i = 0;
+    while i < head.len() {
+        doc[i] = head[i];
+        i += 1;
+    }
+    i = 0;
+    while i < tail.len() {
+        doc[306 + i] = tail[i];
+        i += 1;
+    }
+    doc
+}
 
 fn status(v: Validity) -> u64 {
     match v {
@@ -196,6 +223,12 @@ fn main() -> ! {
     row("q_quotes", || searches(QUOTES, QUOTESQ));
     row("q_values", || searches(VALUES, &[b"auto"]));
     row("q_python", || searches(PYTHON, &[b"c.d", b"b[2]", b"e"]));
+    row("q_hex", || searches(HEX, &[b"api", b"at", b"age"]));
+    row("q_prose", || searches(PROSE, &[b"e", b"es"]));
+    row("q_tilt", || searches(TILT, &[b"ttl", b"target"]));
+    row("q_sensor", || searches(SENSOR, &[b"status", b"set", b"seq"]));
+    row("q_fill", || searches(FILL, &[b"abcdef", b"aaaaaa"]));
+    row("q_run", || searches(RUN, &[b"z", b"y"]));
     row("i_objects", || iterates(&[SHADOW, LONGKEY, PRETTY]));
     row("i_arrays", || iterates(&[ARRAY, RECORDS, STRINGS, b"[]", b"42", b""]));
     pass()
